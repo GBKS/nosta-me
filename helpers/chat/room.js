@@ -29,8 +29,14 @@ export const ROOM_RELAYS = ['wss://nos.lol', 'wss://relay.ditto.pub', 'wss://nos
 export const INNER = {
   MESSAGE: 9, // a chat message, text in content
   ABOUT: 41, // the room's name, as JSON in content
-  PLAY: 8644 // what the room's player is playing, see playlist.js
+  PLAY: 8644, // what the room's player is playing, see playlist.js
+  REACTION: 7 // an emoji on a message: e tag, content, and how big (1 to 3)
 }
+
+// The reactions there are, and how long TNT can burn (seconds).
+export const REACTIONS = ['🔥', '😂', '❤️', '🤯', '👏', '🎉']
+export const MAX_SIZE = 3
+export const FUSES = [30, 300, 3600]
 
 export const MAX_TEXT = 2000
 export const MAX_NAME = 60
@@ -75,13 +81,30 @@ export function roomLink(room, origin) {
   return `${origin}/chat#${room.code}`
 }
 
-export function messageTemplate(room, text, now = Math.floor(Date.now() / 1000)) {
+// A message. With a fuse it's TNT: it blows up that many seconds later,
+// and relays that know NIP-40 drop it then too.
+export function messageTemplate(room, text, now = Math.floor(Date.now() / 1000), { fuse = 0 } = {}) {
+  const tags = [['room', room.pubkey]]
+  if(FUSES.includes(fuse)) tags.push(['expiration', String(now + fuse)])
   return {
     kind: INNER.MESSAGE,
     created_at: now,
-    tags: [['room', room.pubkey]],
+    tags,
     content: String(text).trim().slice(0, MAX_TEXT)
   }
+}
+
+export function reactionTemplate(room, message, emoji, size = 1, now = Math.floor(Date.now() / 1000)) {
+  const tags = [['room', room.pubkey], ['e', message.id], ['p', message.pubkey]]
+  if(size > 1) tags.push(['size', String(Math.min(MAX_SIZE, Math.round(size)))])
+  return { kind: INNER.REACTION, created_at: now, tags, content: emoji }
+}
+
+// When an event expires (NIP-40), or 0 if it doesn't.
+export function expirationOf(event) {
+  const tag = event.tags.find(tag => tag[0] == 'expiration')
+  const value = tag ? parseInt(tag[1], 10) : 0
+  return value > 0 ? value : 0
 }
 
 export function aboutTemplate(room, { name }, now = Math.floor(Date.now() / 1000)) {
@@ -99,10 +122,11 @@ export function cleanName(name) {
 
 // The event to publish for a signed inner event.
 export function wrap(room, inner) {
+  const expires = expirationOf(inner)
   return finalizeEvent({
     kind: ROOM_KIND,
     created_at: inner.created_at,
-    tags: [],
+    tags: expires ? [['expiration', String(expires)]] : [],
     content: nip44.encrypt(JSON.stringify(inner), room.conversationKey)
   }, room.secret)
 }

@@ -1,8 +1,8 @@
 <script setup>
 import { ref, shallowRef, reactive, computed, watch, nextTick, inject, onMounted, onBeforeUnmount } from 'vue'
 import { useSessionStore, LOGIN_TYPE } from '@/stores/session'
-import { decodeRoomKey, openRoom, roomLink, messageTemplate, wrap, nameOf, MAX_TEXT } from '@/helpers/chat/room.js'
-import { createConversation, addInner, removeMessage, blocksOf } from '@/helpers/chat/conversation.js'
+import { decodeRoomKey, openRoom, roomLink, messageTemplate, reactionTemplate, wrap, nameOf, MAX_TEXT, REACTIONS, MAX_SIZE, FUSES } from '@/helpers/chat/room.js'
+import { createConversation, addInner, removeMessage, blocksOf, reactionsOf, explode } from '@/helpers/chat/conversation.js'
 import { playTemplate, tracksOf, latestPlay, onAir } from '@/helpers/chat/playlist.js'
 import { connectRoom } from '@/helpers/chat/connection.js'
 import { rememberRoom, setReturnRoom } from '@/helpers/chat/rooms.js'
@@ -11,7 +11,7 @@ import { newSession, passTemplate, signalEvent, createPresence, applySignal, sto
 import { sign } from '@/helpers/gm/publisher.js'
 import * as sounds from '@/helpers/gm/sounds.js'
 import analytics from '@/helpers/analytics.js'
-import { vSquash, pop, launch, wobble, centerOf } from '@/helpers/chat/motion.js'
+import { vSquash, pop, launch, wobble, shake, centerOf } from '@/helpers/chat/motion.js'
 
 /*
 
@@ -20,6 +20,10 @@ in. What you send shows up right away and is taken back if no relay takes
 it. gm and gn become sunrises (see ChatRise). YouTube links go on the
 room's playlist (see ChatPlayer). Faces of who's here sit under the name,
 and dots bounce while someone types (see helpers/chat/presence.js).
+
+Tap a message to react; hold the emoji to charge it up into a super
+reaction. The 💣 next to the box arms TNT: the next message blows up after
+its fuse burns down.
 
  */
 
@@ -52,6 +56,12 @@ const fx = inject('chatFx', null)
 const sendButton = ref(null)
 const quickButton = ref(null)
 const inviteButton = ref(null)
+const roomElement = ref(null)
+
+const picking = ref(null) // the message whose reaction picker is open
+const charge = ref(null) // { emoji, size } while an emoji is held down
+const fuse = ref(0) // seconds of fuse for the next message, 0 for none
+let chargeTimer = null
 
 // A message that arrives while you're here springs in: yours flies up out
 // of the composer, everyone else's pops up from their avatar.
@@ -238,6 +248,9 @@ function onInner(inner, live) {
 
   if(result == 'about') {
     rememberRoom(props.code, nameOf(inner))
+  } else if(result.reaction) {
+    connection.loadProfiles([inner.pubkey])
+    if(live) nextTick(() => celebrate(result.reaction))
   } else if(result == 'play') {
     connection.loadProfiles([inner.pubkey])
   } else {
@@ -274,7 +287,7 @@ async function send(value) {
   if(fromQuick && button) wobble(button)
   let inner
   try {
-    inner = await sign(messageTemplate(room, content))
+    inner = await sign(messageTemplate(room, content, undefined, { fuse: fromQuick ? 0 : fuse.value }))
   } catch(error) {
     busy.value = false
     showToast(problemText(error.message))
@@ -285,10 +298,11 @@ async function send(value) {
   busy.value = false
   if(!message) return
   if(value === text.value) text.value = ''
+  if(message.expires) fuse.value = 0
   markFresh(message.id)
   version.value++
   scrollToBottom()
-  analytics.track('chat-send', { type: message.greeting || (message.video ? 'video' : 'text') })
+  analytics.track('chat-send', { type: message.greeting || (message.video ? 'video' : 'text'), tnt: message.expires ? 'yes' : 'no' })
 
   const accepted = await connection.publish(wrap(room, inner))
   if(accepted == 0) {
@@ -331,6 +345,128 @@ async function control(track, how) {
     version.value++
     showToast(problemText('no-relay'))
   }
+}
+
+// Reactions
+
+function togglePicker(message) {
+  if(!viewer.value || message.pending) return
+  picking.value = picking.value == message.id ? null : message.id
+}
+
+// Hold an emoji to charge it: every bit longer makes it bigger.
+function startCharge(emoji) {
+  stopCharge()
+  charge.value = { emoji, size: 1 }
+  chargeTimer = setInterval(() => {
+    if(!charge.value || charge.value.size >= MAX_SIZE) return
+    charge.value = { emoji, size: charge.value.size + 1 }
+    sounds.chime(charge.value.size, 0.03)
+  }, 450)
+}
+
+function stopCharge() {
+  clearInterval(chargeTimer)
+  const held = charge.value
+  charge.value = null
+  return held
+}
+
+function releaseCharge(message) {
+  const held = stopCharge()
+  if(held) react(message, held.emoji, held.size)
+}
+
+async function react(message, emoji, size = 1) {
+  picking.value = null
+  if(busy.value || !viewer.value) return
+  busy.value = true
+  let inner
+  try {
+    inner = await sign(reactionTemplate(room, message, emoji, size))
+  } catch(error) {
+    busy.value = false
+    showToast(problemText(error.message))
+    return
+  }
+  busy.value = false
+
+  const result = addInner(conversation, inner)
+  if(!result || !result.reaction) return
+  version.value++
+  nextTick(() => celebrate(result.reaction))
+  analytics.track('chat-react', { size: String(size) })
+
+  const accepted = await connection.publish(wrap(room, inner))
+  if(accepted == 0) {
+    const forMessage = conversation.reactions.get(message.id)
+    if(forMessage) forMessage.delete(inner.pubkey + emoji)
+    conversation.ids.delete(inner.id)
+    version.value++
+    showToast(problemText('no-relay'))
+  }
+}
+
+function bubbleOf(id) {
+  return scroller.value ? scroller.value.querySelector(`[data-id="${id}"]`) : null
+}
+
+// Emoji fly off the message; the bigger the reaction, the bigger the show.
+function celebrate(reaction) {
+  const bubble = bubbleOf(reaction.target)
+  if(!bubble || !fx) return
+  const { x, y } = centerOf(bubble)
+  const size = reaction.size
+  fx.particles({ x, y, items: [reaction.emoji], count: [4, 10, 22][size - 1], size: [24, 32, 44][size - 1], speed: [320, 460, 620][size - 1] })
+  if(size >= 2) fx.burst({ x, y, size: size == 3 ? 160 : 100, color: '#ffe08a' })
+  if(size == 3) {
+    fx.lettering({ x, y: y - 30, text: 'SUPER!', size: 44, tilt: -8, color: '#ff9ad5' })
+    shake(roomElement.value, 10)
+    sounds.chime(3, 0.06)
+  }
+}
+
+// TNT
+
+function cycleFuse() {
+  const i = FUSES.indexOf(fuse.value)
+  fuse.value = i == FUSES.length - 1 ? 0 : FUSES[i + 1]
+}
+
+function fuseLabel(seconds) {
+  if(seconds >= 3600) return Math.round(seconds / 3600) + 'h'
+  if(seconds >= 60 && seconds % 60 == 0) return seconds / 60 + 'm'
+  return seconds + 's'
+}
+
+function fuseLeft(message) {
+  const left = Math.max(0, message.expires - clock.value)
+  if(left >= 3600) return Math.ceil(left / 3600) + 'h'
+  const minutes = Math.floor(left / 60)
+  return minutes + ':' + String(left % 60).padStart(2, '0')
+}
+
+// Blows up the TNT whose fuse has burnt down.
+function blowUp(now) {
+  const places = new Map()
+  for(const message of conversation.messages) {
+    if(message.expires && message.expires <= now) {
+      const bubble = bubbleOf(message.id)
+      if(bubble) places.set(message.id, centerOf(bubble))
+    }
+  }
+  const gone = explode(conversation, now)
+  if(!gone.length) return
+  version.value++
+  if(!fx) return
+  for(const message of gone) {
+    const place = places.get(message.id)
+    if(!place) continue
+    fx.burst({ x: place.x, y: place.y, size: 170, color: '#ffb23e', spikes: 13 })
+    fx.particles({ x: place.x, y: place.y, items: ['💥', '🔥', '✨', '💨'], count: 14, size: 30, speed: 520, spread: Math.PI * 2 })
+    fx.lettering({ x: place.x, y: place.y - 20, text: 'BOOM!', size: 52, tilt: -6, color: '#ff8a3d' })
+  }
+  if(places.size) shake(roomElement.value, 14)
 }
 
 function onKeydown(event) {
@@ -376,7 +512,10 @@ onMounted(async () => {
 
   getReady(false).then(() => signal('here'))
   heartbeat = setInterval(() => signal('here'), HEARTBEAT * 1000)
-  ticker = setInterval(() => { clock.value = Math.floor(Date.now() / 1000) }, 3000)
+  ticker = setInterval(() => {
+    clock.value = Math.floor(Date.now() / 1000)
+    blowUp(clock.value)
+  }, 1000)
   document.addEventListener('visibilitychange', onVisibility)
   window.addEventListener('pagehide', onPageHide)
 
@@ -394,6 +533,7 @@ onBeforeUnmount(() => {
   clearTimeout(toastTimer)
   clearInterval(heartbeat)
   clearInterval(ticker)
+  clearInterval(chargeTimer)
   document.removeEventListener('visibilitychange', onVisibility)
   window.removeEventListener('pagehide', onPageHide)
   signal('gone', true)
@@ -402,7 +542,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="chat-room">
+  <div ref="roomElement" class="chat-room">
     <div class="bar">
       <button v-squash class="back" aria-label="All rooms" title="All rooms" @click="emit('leave')">‹</button>
       <div class="title">
@@ -463,8 +603,40 @@ onBeforeUnmount(() => {
                 <div
                   v-arrive="fresh.has(message.id) ? (message.pubkey == viewer ? 'mine' : 'theirs') : null"
                   class="bubble"
-                  :class="{ '-pending': message.pending }"
-                >{{ message.text }}</div>
+                  :class="{ '-pending': message.pending, '-tnt': message.expires, '-sizzle': message.expires && message.expires - clock <= 10, '-picking': picking == message.id }"
+                  :data-id="message.id"
+                  @click="togglePicker(message)"
+                >
+                  {{ message.text }}
+                  <span v-if="message.expires" class="fuse" :title="'Blows up at ' + timeOf(message.expires)">💣 {{ fuseLeft(message) }}</span>
+                </div>
+                <div v-if="picking == message.id" class="picker" role="group" aria-label="React">
+                  <button
+                    v-for="emoji in REACTIONS"
+                    :key="emoji"
+                    :class="{ '-charging': charge && charge.emoji == emoji }"
+                    :style="charge && charge.emoji == emoji ? { '--charge': charge.size } : null"
+                    :aria-label="'React with ' + emoji"
+                    title="Tap to react, hold to make it bigger"
+                    @pointerdown.prevent="startCharge(emoji)"
+                    @pointerup="releaseCharge(message)"
+                    @pointerleave="stopCharge"
+                    @keydown.enter.prevent="react(message, emoji)"
+                    @keydown.space.prevent="react(message, emoji)"
+                  >{{ emoji }}</button>
+                </div>
+                <div v-if="reactionsOf(conversation, message.id, viewer).length" class="reactions">
+                  <button
+                    v-for="reaction in reactionsOf(conversation, message.id, viewer)"
+                    :key="reaction.emoji"
+                    v-squash
+                    class="chip"
+                    :class="['-size' + reaction.size, { '-mine': reaction.mine }]"
+                    :title="reaction.people.map(pubkey => profileOf(pubkey).name).join(', ')"
+                    :disabled="!viewer || reaction.mine || busy"
+                    @click="react(message, reaction.emoji)"
+                  >{{ reaction.emoji }} <span>{{ reaction.count }}</span></button>
+                </div>
                 <div v-if="message.video && !message.pending" class="on-playlist">
                   📼 On the playlist
                   <button
@@ -495,11 +667,19 @@ onBeforeUnmount(() => {
     <div class="composer">
       <template v-if="viewer">
         <button ref="quickButton" v-squash class="quick" :disabled="busy" :title="night ? 'Say gn' : 'Say gm'" @click="send(night ? 'gn 🌙' : 'gm ☀️')">{{ night ? '🌙' : '☀️' }}</button>
+        <button
+          v-squash
+          class="tnt"
+          :class="{ '-armed': fuse }"
+          :aria-label="fuse ? `TNT on: the next message blows up after ${fuseLabel(fuse)}. Tap for longer or off.` : 'Make the next message TNT'"
+          :title="fuse ? `Blows up after ${fuseLabel(fuse)}` : 'TNT: the next message blows up after a while'"
+          @click="cycleFuse"
+        >💣<span v-if="fuse">{{ fuseLabel(fuse) }}</span></button>
         <textarea
           v-model="text"
           rows="1"
           :maxlength="MAX_TEXT"
-          placeholder="Say something"
+          :placeholder="fuse ? `Blows up after ${fuseLabel(fuse)}` : 'Say something'"
           aria-label="Message"
           @keydown="onKeydown"
         />
@@ -757,10 +937,119 @@ onBeforeUnmount(() => {
       background: rgba(255, 255, 255, 0.92);
       box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
       transform-origin: 0 100%;
-
+      cursor: pointer;
 
       &.-pending {
         opacity: 0.6;
+      }
+
+      &.-picking {
+        box-shadow: 0 0 0 3px rgba(255, 224, 138, 0.9), 0 4px 16px rgba(0, 0, 0, 0.12);
+      }
+
+      // TNT: hazard stripes along the edge and a fuse counting down
+      &.-tnt {
+        border: 3px solid transparent;
+        background:
+          linear-gradient(rgba(255, 255, 255, 0.95), rgba(255, 255, 255, 0.95)) padding-box,
+          repeating-linear-gradient(45deg, #2a1a10 0 8px, #ffb23e 8px 16px) border-box;
+      }
+
+      &.-sizzle {
+        animation: sizzle 120ms infinite;
+      }
+
+      .fuse {
+        display: inline-block;
+        margin-left: 8px;
+        padding: 1px 8px;
+        border-radius: 999px;
+        font-size: 12px;
+        font-weight: 800;
+        white-space: nowrap;
+        color: white;
+        background: #e2462c;
+        vertical-align: 1px;
+      }
+    }
+
+    .picker {
+      display: flex;
+      gap: 2px;
+      padding: 4px;
+      border-radius: 999px;
+      background: rgba(8, 10, 32, 0.75);
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25);
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-touch-callout: none;
+
+      button {
+        --charge: 1;
+        width: 40px;
+        height: 40px;
+        border: 0;
+        border-radius: 50%;
+        font-size: 22px;
+        line-height: 1;
+        background: transparent;
+        cursor: pointer;
+        transition: transform 200ms cubic-bezier(0.3, 1.6, 0.5, 1), background 150ms $ease;
+
+        &:hover {
+          background: rgba(255, 255, 255, 0.15);
+        }
+
+        &.-charging {
+          transform: scale(calc(1 + (var(--charge) - 1) * 0.45)) translateY(calc((var(--charge) - 1) * -4px));
+          background: rgba(255, 224, 138, 0.3);
+        }
+      }
+    }
+
+    .reactions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      margin: -2px 4px 2px 4px;
+
+      .chip {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        height: 26px;
+        padding: 0 9px;
+        border: 0;
+        border-radius: 999px;
+        font-size: 14px;
+        font-weight: 800;
+        color: white;
+        background: rgba(8, 10, 32, 0.55);
+        cursor: pointer;
+
+        span {
+          font-size: 12px;
+        }
+
+        &:disabled {
+          cursor: default;
+        }
+
+        &.-mine {
+          box-shadow: inset 0 0 0 2px #ffd45e;
+        }
+
+        &.-size2 {
+          height: 30px;
+          font-size: 18px;
+        }
+
+        &.-size3 {
+          height: 36px;
+          font-size: 24px;
+          background: linear-gradient(180deg, #ff9ad5, #b05cff);
+        }
       }
     }
 
@@ -808,6 +1097,12 @@ onBeforeUnmount(() => {
         color: #4a2600;
         background: linear-gradient(180deg, #ffe7a6, #ffc766);
         transform-origin: 100% 100%;
+
+        &.-tnt {
+          background:
+            linear-gradient(180deg, #ffe7a6, #ffc766) padding-box,
+            repeating-linear-gradient(45deg, #2a1a10 0 8px, #ffb23e 8px 16px) border-box;
+        }
       }
     }
   }
@@ -859,6 +1154,26 @@ onBeforeUnmount(() => {
       }
     }
 
+    .tnt {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 2px;
+      min-width: 48px;
+      padding: 0 10px;
+      font-size: 20px;
+      color: white;
+      background: rgba(8, 10, 32, 0.45);
+
+      span {
+        font-size: 13px;
+      }
+
+      &.-armed {
+        background: #e2462c;
+      }
+    }
+
     .quick {
       width: 48px;
       font-size: 22px;
@@ -887,6 +1202,24 @@ onBeforeUnmount(() => {
     padding: 12px 20px;
     border-radius: 16px;
     background: rgba(8, 10, 32, 0.85);
+  }
+}
+
+@keyframes sizzle {
+  0%, 100% {
+    translate: 0 0;
+  }
+  25% {
+    translate: -1.5px 0.5px;
+  }
+  75% {
+    translate: 1.5px -0.5px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-room .group .bubble.-sizzle {
+    animation: none;
   }
 }
 
