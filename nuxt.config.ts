@@ -59,7 +59,7 @@ export default defineNuxtConfig({
 				'media-src': ["'self'", 'data:', 'blob:', 'https:'],
 				'font-src': ["'self'", 'data:'],
 				'connect-src': ["'self'", 'https:', 'wss:'], // Relays, NIP-05, NIP-11, LNURL, analytics
-				'frame-src': ['https://embed.wavlake.com'],
+				'frame-src': ['https://embed.wavlake.com', 'https://www.youtube-nocookie.com'], // Wavlake in notes, the chat room's player
 				'frame-ancestors': ["'none'"],
 				'object-src': ["'none'"],
 				'base-uri': ["'none'"],
@@ -74,7 +74,7 @@ export default defineNuxtConfig({
 			permissionsPolicy: {
 				camera: [],
 				'display-capture': [],
-				fullscreen: ['self'], // For videos in notes
+				fullscreen: ['self', '"https://www.youtube-nocookie.com"'], // For videos in notes and the chat room's player
 				geolocation: [],
 				microphone: []
 			},

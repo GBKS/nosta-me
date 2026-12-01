@@ -1,5 +1,6 @@
 import { INNER, nameOf } from '@/helpers/chat/room.js'
 import { greetingOf } from '@/helpers/gm/greetings.js'
+import { videoIdIn, readPlay } from '@/helpers/chat/playlist.js'
 
 /*
 
@@ -15,7 +16,7 @@ const GROUP_GAP = 5 * 60
 const RISE_GAP = 3 * 3600
 
 export function createConversation() {
-  return { messages: [], ids: new Set(), about: null }
+  return { messages: [], ids: new Set(), about: null, plays: [] }
 }
 
 // The gm or gn a message says, or null.
@@ -24,7 +25,7 @@ export function greetingIn(text) {
 }
 
 // Adds an inner event. Returns the message it became, 'about' for a
-// room name, or null if it was already there or isn't something we show.
+// room name, 'play' for the player, or null if it was already there or isn't something we show.
 export function addInner(conversation, inner, { pending = false } = {}) {
   if(conversation.ids.has(inner.id)) return null
 
@@ -36,6 +37,14 @@ export function addInner(conversation, inner, { pending = false } = {}) {
     return 'about'
   }
 
+  if(inner.kind == INNER.PLAY) {
+    const play = readPlay(inner)
+    if(!play) return null
+    conversation.ids.add(inner.id)
+    conversation.plays.push(play)
+    return 'play'
+  }
+
   if(inner.kind != INNER.MESSAGE || !inner.content.trim()) return null
 
   conversation.ids.add(inner.id)
@@ -45,6 +54,7 @@ export function addInner(conversation, inner, { pending = false } = {}) {
     t: inner.created_at,
     text: inner.content.trim(),
     greeting: greetingIn(inner.content),
+    video: videoIdIn(inner.content),
     pending
   }
 
