@@ -1,7 +1,8 @@
 <script setup>
-import { computed, watch, onMounted } from 'vue'
+import { ref, computed, watch, inject, onMounted, onBeforeUnmount } from 'vue'
 import * as sounds from '@/helpers/gm/sounds.js'
 import { peopleText } from '@/helpers/chat/text.js'
+import { vSquash, pop, centerOf } from '@/helpers/chat/motion.js'
 
 /*
 
@@ -24,6 +25,35 @@ const props = defineProps({
 })
 
 const emit = defineEmits(['join'])
+
+const fx = inject('chatFx', null)
+const orb = ref(null)
+const RISE_MS = 2400
+let riseTimer = null
+
+const color = () => props.block.greeting == 'gn' ? '#e6e4ff' : '#ffd45e'
+
+// The big moment: the sun is up.
+function shine() {
+  if(!fx || !orb.value) return
+  const { x, y } = centerOf(orb.value)
+  fx.burst({ x, y, size: 150, color: color(), spikes: 14 })
+  fx.lettering({ x, y: y - 70, text: props.block.greeting == 'gn' ? 'gn~' : 'gm!', size: 54, color: color(), tilt: -8 })
+}
+
+// Someone piled on: their face pops onto the sun with a little impact.
+const vLand = {
+  mounted(element, { value }) {
+    if(!value) return
+    pop(element, { from: 0, stiffness: 500, damping: 13 })
+    if(!fx) return
+    requestAnimationFrame(() => {
+      const { x, y } = centerOf(element)
+      fx.burst({ x, y, size: 70, color: color(), spikes: 9 })
+      fx.lettering({ x: x + 30, y: y - 20, text: props.block.greeting, size: 28, color: color(), tilt: 10, rise: 30 })
+    })
+  }
+}
 
 const moon = computed(() => props.block.greeting == 'gn')
 const rising = computed(() => props.fresh.has(props.block.messages[0].id))
@@ -55,9 +85,12 @@ function isFreshPerson(pubkey) {
 
 onMounted(() => {
   if(!rising.value) return
+  riseTimer = setTimeout(shine, RISE_MS - 300)
   if(moon.value) sounds.moonrise()
   else sounds.sunrise()
 })
+
+onBeforeUnmount(() => clearTimeout(riseTimer))
 
 watch(() => props.block.people.length, (count, before) => {
   if(count > before) sounds.chime(count, 0.06, moon.value)
@@ -67,14 +100,14 @@ watch(() => props.block.people.length, (count, before) => {
 <template>
   <div class="chat-rise" :class="{ '-moon': moon, '-rising': rising }" :style="{ '--size': size + 'px' }">
     <div class="scene">
-      <div class="orb">
+      <div ref="orb" class="orb">
         <div class="light" />
       </div>
       <NuxtLink
         v-for="(pubkey, index) in block.people"
         :key="pubkey"
+        v-land="isFreshPerson(pubkey) && (index > 0 || !rising)"
         class="face"
-        :class="{ '-fresh': isFreshPerson(pubkey) && (index > 0 || !rising) }"
         :style="spot(index)"
         :to="'/' + pubkey"
         :title="profileOf(pubkey).name"
@@ -86,7 +119,7 @@ watch(() => props.block.people.length, (count, before) => {
     <p v-for="message in words" :key="message.id" class="words">
       <strong>{{ profileOf(message.pubkey).name }}</strong> {{ message.text }}
     </p>
-    <button v-if="canJoin" class="join" :disabled="busy" @click="emit('join')">
+    <button v-if="canJoin" v-squash class="join" :disabled="busy" @click="emit('join')">
       {{ moon ? 'gn back 🌙' : 'gm back ☀️' }}
     </button>
   </div>
@@ -183,9 +216,6 @@ watch(() => props.block.people.length, (count, before) => {
       object-fit: cover;
     }
 
-    &.-fresh {
-      animation: pop 600ms cubic-bezier(0.3, 1.8, 0.5, 1);
-    }
   }
 
   &.-rising .face:first-of-type {
@@ -221,7 +251,7 @@ watch(() => props.block.people.length, (count, before) => {
     transition: transform 150ms $ease;
 
     &:hover {
-      transform: scale(1.06);
+      filter: brightness(1.08);
     }
 
     &:disabled {
@@ -241,10 +271,6 @@ watch(() => props.block.people.length, (count, before) => {
   to { transform: translate(-50%, 0) scale(1); filter: brightness(1); }
 }
 
-@keyframes pop {
-  0% { scale: 0; }
-  100% { scale: 1; }
-}
 
 @keyframes fade-in {
   0%, 60% { opacity: 0; }

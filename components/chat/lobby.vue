@@ -6,6 +6,7 @@ import { listRooms, forgetRoom } from '@/helpers/chat/rooms.js'
 import { sign } from '@/helpers/gm/publisher.js'
 import { problemText } from '@/helpers/chat/text.js'
 import analytics from '@/helpers/analytics.js'
+import { vSquash } from '@/helpers/chat/motion.js'
 
 /*
 
@@ -74,9 +75,9 @@ onMounted(() => {
           placeholder="Name a new room"
           aria-label="Room name"
         >
-        <button type="submit" :disabled="busy || !name.trim()">{{ busy ? 'Starting…' : 'Start a room' }}</button>
+        <button v-squash type="submit" :disabled="busy || !name.trim()">{{ busy ? 'Starting…' : 'Start a room' }}</button>
       </form>
-      <NuxtLink v-else class="login" :to="loginLink">Log in to start a room</NuxtLink>
+      <NuxtLink v-else v-squash class="login" :to="loginLink">Log in to start a room</NuxtLink>
       <p v-if="problem" class="problem">{{ problem }}</p>
 
       <template v-if="rooms.length">
@@ -172,7 +173,7 @@ onMounted(() => {
     transition: transform 150ms $ease, opacity 150ms $ease;
 
     &:hover {
-      transform: scale(1.04);
+      filter: brightness(1.08);
     }
 
     &:disabled {
