@@ -239,6 +239,44 @@ export function createFx(root) {
       }
     },
 
+    // Something (an emoji) flying from one point to another along a curve.
+    // `fall` makes it drop like a stone instead; `vanish` fades it at the end.
+    // `onArrive` runs when it gets there, right away with reduced motion.
+    fly({ from, to, emoji, size = 44, duration = 700, lift = 80, fall = false, vanish = false, onArrive }) {
+      if(reducedMotion()) {
+        if(onArrive) onArrive()
+        return
+      }
+      const element = add('fx-carrier')
+      element.textContent = emoji
+      element.style.fontSize = size + 'px'
+      // Emoji animals look left; flip the ones going right
+      const flip = to.x > from.x ? -1 : 1
+      const control = { x: (from.x + to.x) / 2, y: Math.min(from.y, to.y) - lift }
+      const frames = []
+      const steps = 16
+      for(let i = 0; i <= steps; i++) {
+        const t = i / steps
+        let x, y
+        if(fall) {
+          x = from.x + (to.x - from.x) * t
+          y = from.y + (to.y - from.y) * t * t
+        } else {
+          x = (1 - t) * (1 - t) * from.x + 2 * (1 - t) * t * control.x + t * t * to.x
+          y = (1 - t) * (1 - t) * from.y + 2 * (1 - t) * t * control.y + t * t * to.y
+        }
+        // A little flap or wobble on the way
+        const tilt = fall ? 0 : Math.sin(t * Math.PI * 6) * 8
+        frames.push({
+          transform: `translate(${(x - size / 2).toFixed(1)}px, ${(y - size / 2).toFixed(1)}px) scaleX(${flip}) rotate(${tilt.toFixed(1)}deg)`,
+          opacity: vanish && t > 0.75 ? 1 - (t - 0.75) / 0.25 : 1
+        })
+      }
+      const animation = element.animate(frames, { duration, easing: 'linear' })
+      done(animation, element)
+      if(onArrive) animation.addEventListener('finish', onArrive)
+    },
+
     // A sound effect word, slapped on with a spring and a tilt.
     lettering({ x, y, text, color = '#ffd45e', size = 40, tilt = -10, rise = 40 }) {
       if(reducedMotion()) return

@@ -1,4 +1,4 @@
-import { INNER, REACTIONS, MAX_SIZE, nameOf, expirationOf } from '@/helpers/chat/room.js'
+import { INNER, REACTIONS, MAX_SIZE, ANIMALS, SNAIL_DELAY, nameOf, expirationOf } from '@/helpers/chat/room.js'
 import { greetingOf } from '@/helpers/gm/greetings.js'
 import { videoIdIn, readPlay } from '@/helpers/chat/playlist.js'
 
@@ -10,7 +10,9 @@ Messages from the same person in a row form one group of bubbles. A gm or gn
 gets its own block: a sun (or moon) rising, and every gm (or gn) right after
 it piles into the same sunrise instead of starting a new one.
 
-Reactions hang off the message they're for. TNT messages (with an
+Messages can come by animal; one that comes by snail is on its way for a
+minute before anyone sees it (see `arrived`). Reactions hang off the
+message they're for. TNT messages (with an
 expiration) are gone once their time is up, reactions and all.
 
  */
@@ -75,6 +77,7 @@ export function addInner(conversation, inner, { pending = false, now = Math.floo
     greeting: greetingIn(inner.content),
     video: videoIdIn(inner.content),
     expires,
+    by: animalOf(inner),
     pending
   }
 
@@ -85,6 +88,27 @@ export function addInner(conversation, inner, { pending = false, now = Math.floo
   list.splice(i, 0, message)
 
   return message
+}
+
+function animalOf(inner) {
+  const tag = inner.tags.find(tag => tag[0] == 'by')
+  return tag && ANIMALS.includes(tag[1]) ? tag[1] : null
+}
+
+// When a message gets there: later for a snail.
+export function arrivalOf(message) {
+  return message.by == 'snail' ? message.t + SNAIL_DELAY : message.t
+}
+
+// The messages that have got there by `now`, and the ones still on the way.
+export function arrived(messages, now = Math.floor(Date.now() / 1000)) {
+  const here = []
+  const coming = []
+  for(const message of messages) {
+    if(arrivalOf(message) <= now) here.push(message)
+    else coming.push(message)
+  }
+  return { here, coming }
 }
 
 export function removeMessage(conversation, id) {
