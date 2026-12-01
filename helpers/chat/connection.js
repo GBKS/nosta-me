@@ -1,18 +1,20 @@
 import { SimplePool } from 'nostr-tools/pool'
 import { verifyEvent } from 'nostr-tools/pure'
 import { ROOM_KIND, ROOM_RELAYS, unwrap } from '@/helpers/chat/room.js'
+import { SIGNAL_KIND, readSignal } from '@/helpers/chat/presence.js'
 import { PROFILE_RELAYS, chunk } from '@/helpers/gm/loader.js'
 
 /*
 
 The connection to a room's relays while the room is open: the history, new
-events as they come, sending, and the profiles of the people in it.
+events as they come, sending, who's here, and the profiles of the people in
+it.
 
  */
 
 const HISTORY = 500
 
-export function connectRoom(room, { onInner, onLoaded, onProfile }) {
+export function connectRoom(room, { onInner, onLoaded, onProfile, onSignal }) {
   const pool = new SimplePool({ enablePing: true })
   const open = new Set()
   let closed = false
@@ -38,6 +40,17 @@ export function connectRoom(room, { onInner, onLoaded, onProfile }) {
     }
   }))
 
+  // Who's here and typing: only live, relays don't keep these
+  if(onSignal) {
+    open.add(pool.subscribeMany(ROOM_RELAYS, { kinds: [SIGNAL_KIND], authors: [room.pubkey], since: Math.floor(Date.now() / 1000) - 10 }, {
+      onevent: event => {
+        if(closed) return
+        const signal = readSignal(room, event)
+        if(signal) onSignal(signal)
+      }
+    }))
+  }
+
   const asked = new Set()
 
   return {
@@ -49,6 +62,17 @@ export function connectRoom(room, { onInner, onLoaded, onProfile }) {
         return results.filter(result => result.status == 'fulfilled').length
       } catch(error) {
         return 0
+      }
+    },
+
+    // Sends a signal without waiting to hear back. `force` sends even while
+    // closing, for the goodbye.
+    signal(event, force = false) {
+      if(closed && !force) return
+      try {
+        pool.publish(ROOM_RELAYS, event).forEach(promise => promise.catch(() => {}))
+      } catch(error) {
+        // Not worth bothering anyone about
       }
     },
 

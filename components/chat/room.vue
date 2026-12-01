@@ -1,12 +1,13 @@
 <script setup>
-import { ref, shallowRef, reactive, computed, nextTick, inject, onMounted, onBeforeUnmount } from 'vue'
-import { useSessionStore } from '@/stores/session'
+import { ref, shallowRef, reactive, computed, watch, nextTick, inject, onMounted, onBeforeUnmount } from 'vue'
+import { useSessionStore, LOGIN_TYPE } from '@/stores/session'
 import { decodeRoomKey, openRoom, roomLink, messageTemplate, wrap, nameOf, MAX_TEXT } from '@/helpers/chat/room.js'
 import { createConversation, addInner, removeMessage, blocksOf } from '@/helpers/chat/conversation.js'
 import { playTemplate, tracksOf, latestPlay, onAir } from '@/helpers/chat/playlist.js'
 import { connectRoom } from '@/helpers/chat/connection.js'
 import { rememberRoom, setReturnRoom } from '@/helpers/chat/rooms.js'
-import { problemText, shortKey } from '@/helpers/chat/text.js'
+import { problemText, shortKey, peopleText } from '@/helpers/chat/text.js'
+import { newSession, passTemplate, signalEvent, createPresence, applySignal, stopTyping, hereNow, loadPass, savePass, HEARTBEAT } from '@/helpers/chat/presence.js'
 import { sign } from '@/helpers/gm/publisher.js'
 import * as sounds from '@/helpers/gm/sounds.js'
 import analytics from '@/helpers/analytics.js'
@@ -17,7 +18,8 @@ import { vSquash, pop, launch, wobble, centerOf } from '@/helpers/chat/motion.js
 A chat room: the history, new messages as they arrive, and a box to write
 in. What you send shows up right away and is taken back if no relay takes
 it. gm and gn become sunrises (see ChatRise). YouTube links go on the
-room's playlist (see ChatPlayer).
+room's playlist (see ChatPlayer). Faces of who's here sit under the name,
+and dots bounce while someone types (see helpers/chat/presence.js).
 
  */
 
@@ -63,6 +65,104 @@ const vArrive = {
 
 let connection = null
 let toastTimer = null
+
+// Who's here. You sign a pass once per room and week (see presence.js);
+// with a private key that happens right away, with an extension only after
+// your first message, so opening a room never asks for a signature.
+const presence = createPresence()
+const presenceVersion = ref(0)
+const clock = ref(Math.floor(Date.now() / 1000))
+let me = null // { session, pass }, pass is null for guests
+let passing = null
+let lastTyping = 0
+let heartbeat = null
+let ticker = null
+
+const here = computed(() => {
+  presenceVersion.value
+  return hereNow(presence, viewer.value, clock.value)
+})
+
+const hereText = computed(() => {
+  const names = here.value.people.map(pubkey => profileOf(pubkey).name)
+  const guests = here.value.guests
+  if(guests) names.push(guests == 1 ? 'a guest' : `${guests} guests`)
+  if(!names.length) return ''
+  return peopleText(names) + (names.length == 1 && !guests ? ' is here' : ' are here')
+})
+
+const typingText = computed(() => {
+  const names = here.value.typing.map(pubkey => profileOf(pubkey).name)
+  if(!names.length) return ''
+  return peopleText(names) + (names.length == 1 ? ' is typing' : ' are typing')
+})
+
+// Your way of saying you're here: a pass if you have one, else as a guest.
+async function getReady(allowPrompt) {
+  if(!viewer.value) {
+    if(!me) me = { session: newSession(), pass: null }
+    return me
+  }
+  if(me && me.pass && me.pass.pubkey == viewer.value) return me
+
+  const saved = loadPass(room, viewer.value)
+  if(saved) return (me = saved)
+
+  const silent = sessionStore.loginType == LOGIN_TYPE.PRIVATE_KEY
+  if(!silent && !allowPrompt) return null
+
+  if(!passing) {
+    passing = (async () => {
+      const session = newSession()
+      try {
+        const pass = await sign(passTemplate(room, session.pubkey))
+        savePass(room, viewer.value, session, pass)
+        me = { session, pass }
+        signal('here')
+      } catch(error) {
+        // Fine, you just won't show up as here
+      }
+      passing = null
+    })()
+  }
+  await passing
+  return me && me.pass ? me : null
+}
+
+function signal(state, force = false) {
+  if(!me || !connection) return
+  if(state != 'gone' && document.visibilityState == 'hidden') return
+  connection.signal(signalEvent(room, { ...me, state }), force)
+}
+
+function onSignal(signal) {
+  if(me && signal.session == me.session.pubkey) return
+  if(!applySignal(presence, signal)) return
+  if(signal.who) connection.loadProfiles([signal.who])
+  presenceVersion.value++
+}
+
+function onVisibility() {
+  signal(document.visibilityState == 'hidden' ? 'gone' : 'here', true)
+}
+
+function onPageHide() {
+  signal('gone', true)
+}
+
+// Tell the room you're typing, at most every few seconds.
+watch(text, value => {
+  const now = Date.now()
+  if(!value.trim() || !me || !me.pass || now - lastTyping < 3000) return
+  lastTyping = now
+  signal('typing')
+})
+
+const vFace = {
+  mounted(element) {
+    pop(element, { from: 0, origin: '50% 50%' })
+  }
+}
 
 const blocks = computed(() => {
   version.value
@@ -142,6 +242,8 @@ function onInner(inner, live) {
     connection.loadProfiles([inner.pubkey])
   } else {
     connection.loadProfiles([inner.pubkey])
+    stopTyping(presence, inner.pubkey)
+    presenceVersion.value++
     if(live) {
       markFresh(result.id)
       if(!result.greeting) sounds.chime(1, 0.04)
@@ -195,6 +297,9 @@ async function send(value) {
     showToast(problemText('no-relay'))
   } else {
     message.pending = false
+    lastTyping = 0
+    // Having said something, you can show up as here
+    if(!me || !me.pass) getReady(true)
     // A video shared while the TV is off starts playing
     if(message.video && !onAir(latestPlay(conversation.plays))) control({ id: message.id, video: message.video }, 'add')
   }
@@ -266,8 +371,14 @@ function timeOf(t) {
 onMounted(async () => {
   muted.value = sounds.isMuted()
   rememberRoom(props.code)
-  connection = connectRoom(room, { onInner, onLoaded, onProfile: storeProfile })
+  connection = connectRoom(room, { onInner, onLoaded, onProfile: storeProfile, onSignal })
   if(viewer.value) connection.loadProfiles([viewer.value])
+
+  getReady(false).then(() => signal('here'))
+  heartbeat = setInterval(() => signal('here'), HEARTBEAT * 1000)
+  ticker = setInterval(() => { clock.value = Math.floor(Date.now() / 1000) }, 3000)
+  document.addEventListener('visibilitychange', onVisibility)
+  window.addEventListener('pagehide', onPageHide)
 
   // A room that was just created: its name goes out first
   if(props.created) {
@@ -281,6 +392,11 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   clearTimeout(toastTimer)
+  clearInterval(heartbeat)
+  clearInterval(ticker)
+  document.removeEventListener('visibilitychange', onVisibility)
+  window.removeEventListener('pagehide', onPageHide)
+  signal('gone', true)
   if(connection) connection.close()
 })
 </script>
@@ -289,7 +405,18 @@ onBeforeUnmount(() => {
   <div class="chat-room">
     <div class="bar">
       <button v-squash class="back" aria-label="All rooms" title="All rooms" @click="emit('leave')">‹</button>
-      <h1>{{ roomName || (loaded ? 'Unnamed room' : '…') }}</h1>
+      <div class="title">
+        <h1>{{ roomName || (loaded ? 'Unnamed room' : '…') }}</h1>
+        <div v-if="hereText" class="here">
+          <span class="faces">
+            <span v-for="pubkey in here.people.slice(0, 5)" :key="pubkey" v-face class="face" :title="profileOf(pubkey).name">
+              <img v-if="profileOf(pubkey).picture" :src="profileOf(pubkey).picture" alt="" referrerpolicy="no-referrer">
+            </span>
+          </span>
+          <span class="dot" aria-hidden="true" />
+          <span class="words">{{ hereText }}</span>
+        </div>
+      </div>
       <button ref="inviteButton" v-squash class="invite" @click="copyLink">{{ copied ? 'Link copied' : 'Invite' }}</button>
       <button
         v-squash
@@ -352,6 +479,16 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </template>
+
+        <div v-if="typingText" class="typing" role="status">
+          <span class="faces">
+            <span v-for="pubkey in here.typing.slice(0, 3)" :key="pubkey" class="face">
+              <img v-if="profileOf(pubkey).picture" :src="profileOf(pubkey).picture" alt="" referrerpolicy="no-referrer">
+            </span>
+          </span>
+          <span class="dots" aria-hidden="true"><i /><i /><i /></span>
+          <span class="words">{{ typingText }}</span>
+        </div>
       </div>
     </div>
 
@@ -401,9 +538,38 @@ onBeforeUnmount(() => {
     margin: 0 auto;
     padding: 0 15px 10px 15px;
 
+    .title {
+      flex-grow: 1;
+      min-width: 0;
+    }
+
+    .here {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-top: 2px;
+      font-size: 13px;
+      font-weight: 700;
+      text-shadow: 0 1px 6px rgba(0, 0, 0, 0.4);
+
+      .words {
+        overflow: hidden;
+        white-space: nowrap;
+        text-overflow: ellipsis;
+      }
+
+      .dot {
+        flex-shrink: 0;
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: #7dffa8;
+        box-shadow: 0 0 8px #7dffa8;
+      }
+    }
+
     h1 {
       color: white;
-      flex-grow: 1;
       min-width: 0;
       margin: 0;
       overflow: hidden;
@@ -466,6 +632,70 @@ onBeforeUnmount(() => {
       margin: 0 auto;
       padding: 20px 15px;
       justify-content: flex-end;
+    }
+  }
+
+  .faces {
+    display: flex;
+    flex-shrink: 0;
+
+    .face {
+      width: 22px;
+      height: 22px;
+      margin-left: -6px;
+      border-radius: 50%;
+      overflow: hidden;
+      background: linear-gradient(135deg, #8a7ad8, #4a3f8a);
+      box-shadow: 0 0 0 2px rgba(8, 10, 32, 0.6);
+
+      &:first-child {
+        margin-left: 0;
+      }
+
+      img {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+      }
+    }
+  }
+
+  .typing {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    font-weight: 700;
+    text-shadow: 0 1px 6px rgba(0, 0, 0, 0.4);
+
+    .dots {
+      display: flex;
+      gap: 4px;
+      padding: 10px 14px;
+      border-radius: 18px 18px 18px 6px;
+      background: rgba(255, 255, 255, 0.92);
+
+      i {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: #6a6a8a;
+        animation: typing-bounce 1s infinite;
+
+        &:nth-child(2) {
+          animation-delay: 0.15s;
+        }
+
+        &:nth-child(3) {
+          animation-delay: 0.3s;
+        }
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .dots i {
+        animation: none;
+      }
     }
   }
 
@@ -657,6 +887,15 @@ onBeforeUnmount(() => {
     padding: 12px 20px;
     border-radius: 16px;
     background: rgba(8, 10, 32, 0.85);
+  }
+}
+
+@keyframes typing-bounce {
+  0%, 60%, 100% {
+    transform: translateY(0);
+  }
+  30% {
+    transform: translateY(-5px);
   }
 }
 
