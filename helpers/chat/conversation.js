@@ -1,4 +1,4 @@
-import { INNER, nameOf } from '@/helpers/chat/room.js'
+import { INNER, REACTIONS, MAX_SIZE, nameOf, expirationOf } from '@/helpers/chat/room.js'
 import { greetingOf } from '@/helpers/gm/greetings.js'
 import { videoIdIn, readPlay } from '@/helpers/chat/playlist.js'
 
@@ -10,13 +10,16 @@ Messages from the same person in a row form one group of bubbles. A gm or gn
 gets its own block: a sun (or moon) rising, and every gm (or gn) right after
 it piles into the same sunrise instead of starting a new one.
 
+Reactions hang off the message they're for. TNT messages (with an
+expiration) are gone once their time is up, reactions and all.
+
  */
 
 const GROUP_GAP = 5 * 60
 const RISE_GAP = 3 * 3600
 
 export function createConversation() {
-  return { messages: [], ids: new Set(), about: null, plays: [] }
+  return { messages: [], ids: new Set(), about: null, plays: [], reactions: new Map() }
 }
 
 // The gm or gn a message says, or null.
@@ -25,9 +28,23 @@ export function greetingIn(text) {
 }
 
 // Adds an inner event. Returns the message it became, 'about' for a
-// room name, 'play' for the player, or null if it was already there or isn't something we show.
-export function addInner(conversation, inner, { pending = false } = {}) {
+// room name, 'play' for the player, { reaction } for a reaction, or null if it was already there or isn't something we show.
+export function addInner(conversation, inner, { pending = false, now = Math.floor(Date.now() / 1000) } = {}) {
   if(conversation.ids.has(inner.id)) return null
+
+  if(inner.kind == INNER.REACTION) {
+    const reaction = readReaction(inner)
+    if(!reaction) return null
+    conversation.ids.add(inner.id)
+    if(!conversation.reactions.has(reaction.target)) conversation.reactions.set(reaction.target, new Map())
+    const forMessage = conversation.reactions.get(reaction.target)
+    const key = reaction.pubkey + reaction.emoji
+    const old = forMessage.get(key)
+    // One of each emoji per person; a bigger one replaces a smaller one
+    if(old && old.size >= reaction.size) return null
+    forMessage.set(key, old ? { ...reaction, t: old.t } : reaction)
+    return { reaction }
+  }
 
   if(inner.kind == INNER.ABOUT) {
     if(conversation.about && conversation.about.created_at >= inner.created_at) return null
@@ -46,6 +63,8 @@ export function addInner(conversation, inner, { pending = false } = {}) {
   }
 
   if(inner.kind != INNER.MESSAGE || !inner.content.trim()) return null
+  const expires = expirationOf(inner)
+  if(expires && expires <= now) return null
 
   conversation.ids.add(inner.id)
   const message = {
@@ -55,6 +74,7 @@ export function addInner(conversation, inner, { pending = false } = {}) {
     text: inner.content.trim(),
     greeting: greetingIn(inner.content),
     video: videoIdIn(inner.content),
+    expires,
     pending
   }
 
@@ -71,6 +91,45 @@ export function removeMessage(conversation, id) {
   const i = conversation.messages.findIndex(message => message.id == id)
   if(i != -1) conversation.messages.splice(i, 1)
   conversation.ids.delete(id)
+  conversation.reactions.delete(id)
+}
+
+// Takes out the TNT whose time is up. Returns what blew up. They stay in
+// `ids`, so they don't come back.
+export function explode(conversation, now = Math.floor(Date.now() / 1000)) {
+  const gone = conversation.messages.filter(message => message.expires && message.expires <= now)
+  if(!gone.length) return gone
+  conversation.messages = conversation.messages.filter(message => !gone.includes(message))
+  gone.forEach(message => conversation.reactions.delete(message.id))
+  return gone
+}
+
+function readReaction(inner) {
+  if(!REACTIONS.includes(inner.content)) return null
+  const target = inner.tags.find(tag => tag[0] == 'e')
+  if(!target || !/^[0-9a-f]{64}$/.test(target[1])) return null
+  const sizeTag = inner.tags.find(tag => tag[0] == 'size')
+  const size = sizeTag ? parseInt(sizeTag[1], 10) : 1
+  if(!(size >= 1 && size <= MAX_SIZE)) return null
+  return { id: inner.id, pubkey: inner.pubkey, target: target[1], emoji: inner.content, size, t: inner.created_at }
+}
+
+// The reactions on a message, one entry per emoji, in the order they came:
+// { emoji, count, size (the biggest), people, mine }.
+export function reactionsOf(conversation, id, me) {
+  const forMessage = conversation.reactions.get(id)
+  if(!forMessage) return []
+  const byEmoji = new Map()
+  const all = [...forMessage.values()].sort((a, b) => a.t - b.t || (a.id < b.id ? -1 : 1))
+  for(const reaction of all) {
+    const entry = byEmoji.get(reaction.emoji) || { emoji: reaction.emoji, count: 0, size: 1, people: [], mine: false }
+    entry.count++
+    entry.size = Math.max(entry.size, reaction.size)
+    entry.people.push(reaction.pubkey)
+    if(reaction.pubkey == me) entry.mine = true
+    byEmoji.set(reaction.emoji, entry)
+  }
+  return [...byEmoji.values()]
 }
 
 // The messages as blocks to show: { type: 'group', pubkey, messages } or

@@ -114,6 +114,33 @@ export const vSquash = {
   }
 }
 
+// A short hard shake, for big moments. `strength` in pixels.
+export function shake(element, strength = 8) {
+  if(!element) return null
+  const frames = []
+  for(let i = 0; i <= 10; i++) {
+    const fade = 1 - i / 10
+    const x = i == 10 ? 0 : (i % 2 ? -1 : 1) * strength * fade * (0.6 + Math.random() * 0.4)
+    const y = i == 10 ? 0 : (Math.random() - 0.5) * strength * fade
+    frames.push({ transform: `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px)` })
+  }
+  return play(element, { keyframes: frames, duration: 420 })
+}
+
+// Points along a thrown arc: out at `angle` with `speed`, pulled down by
+// `gravity`, for `seconds`. Positions relative to the start.
+export function arcPoints({ angle, speed, gravity = 900, seconds = 0.9, steps = 12 }) {
+  const points = []
+  for(let i = 0; i <= steps; i++) {
+    const t = (i / steps) * seconds
+    points.push({
+      x: Math.cos(angle) * speed * t,
+      y: Math.sin(angle) * speed * t + 0.5 * gravity * t * t
+    })
+  }
+  return points
+}
+
 // The middle of an element on screen.
 export function centerOf(element) {
   const rect = element.getBoundingClientRect()
@@ -188,6 +215,27 @@ export function createFx(root) {
           { transform: `${start} translateX(8px) scaleX(0.2)`, opacity: 1 },
           { transform: `${start} translateX(${24 + length}px) scaleX(1)`, opacity: 0 }
         ], { duration: 320 + Math.random() * 120, easing: 'cubic-bezier(0.1, 0.7, 0.3, 1)' }), element)
+      }
+    },
+
+    // Things (emoji) thrown out of a point, falling as they go.
+    particles({ x, y, items, count = 8, size = 28, speed = 420, spread = Math.PI * 1.2, angle = -Math.PI / 2, gravity = 900, seconds = 0.9 }) {
+      if(reducedMotion()) return
+      for(let i = 0; i < count; i++) {
+        const element = add('fx-particle')
+        element.textContent = items[i % items.length]
+        element.style.fontSize = Math.round(size * (0.75 + Math.random() * 0.5)) + 'px'
+        const a = angle + (Math.random() - 0.5) * spread
+        const points = arcPoints({ angle: a, speed: speed * (0.6 + Math.random() * 0.6), gravity, seconds })
+        const turn = (Math.random() - 0.5) * 360
+        const frames = points.map((point, j) => {
+          const progress = j / (points.length - 1)
+          return {
+            transform: `translate(${(x + point.x - size / 2).toFixed(1)}px, ${(y + point.y - size / 2).toFixed(1)}px) rotate(${(turn * progress).toFixed(0)}deg) scale(${progress < 0.15 ? 0.4 + progress * 4 : 1})`,
+            opacity: progress < 0.7 ? 1 : 1 - (progress - 0.7) / 0.3
+          }
+        })
+        done(element.animate(frames, { duration: seconds * 1000, easing: 'linear' }), element)
       }
     },
 
