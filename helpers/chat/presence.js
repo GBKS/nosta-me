@@ -1,6 +1,7 @@
 import { generateSecretKey, getPublicKey, finalizeEvent, verifyEvent } from 'nostr-tools/pure'
 import * as nip44 from 'nostr-tools/nip44'
 import { bytesToHex, hexToBytes } from 'nostr-tools/utils'
+import { soundIn } from '@/helpers/chat/soundboard.js'
 
 /*
 
@@ -16,7 +17,7 @@ every time with a browser extension. Instead you sign one pass per room:
 "this throwaway key speaks for me here, for a week". The throwaway key signs
 the signals, and the pass rides along with each one so everyone can check
 it. People who aren't logged in send signals without a pass and show up as
-guests.
+guests. The soundboard rides along too: a signal can say 'sound:airhorn'.
 
  */
 
@@ -25,6 +26,8 @@ export const PING_KIND = 28643 // inside: signed by the throwaway key
 export const PASS_KIND = 8645 // inside: signed by you, names the throwaway key
 
 export const STATES = ['here', 'typing', 'gone']
+
+const knownState = state => STATES.includes(state) || !!soundIn(state)
 
 export const PASS_DAYS = 7
 export const HEARTBEAT = 30 // seconds between "here"s while the room is open
@@ -95,7 +98,7 @@ export function signalEvent(room, { session, pass = null, state = 'here' }, now 
 }
 
 // What a signal says: { who, guest, session, state, t }, or null if it's
-// not believable. `who` is the person for a signal with a pass.
+// not believable. For a sound, state is 'sound' and `sound` its name. `who` is the person for a signal with a pass.
 export function readSignal(room, outer, now = Math.floor(Date.now() / 1000)) {
   if(!outer || outer.kind != SIGNAL_KIND || outer.pubkey != room.pubkey) return null
 
@@ -108,7 +111,7 @@ export function readSignal(room, outer, now = Math.floor(Date.now() / 1000)) {
   if(!body || typeof body != 'object') return null
 
   const { ping, pass } = body
-  if(!ping || typeof ping != 'object' || ping.kind != PING_KIND || !STATES.includes(ping.content)) return null
+  if(!ping || typeof ping != 'object' || ping.kind != PING_KIND || !knownState(ping.content)) return null
   if(!inRoom(room, ping)) return null
   // Old signals mean nothing, and ones from the future are made up
   if(Math.abs(now - ping.created_at) > AWAY) return null
@@ -116,10 +119,15 @@ export function readSignal(room, outer, now = Math.floor(Date.now() / 1000)) {
 
   if(pass) {
     if(passSession(room, pass, now) != ping.pubkey) return null
-    return { who: pass.pubkey, guest: false, session: ping.pubkey, state: ping.content, t: ping.created_at }
+    return withSound({ who: pass.pubkey, guest: false, session: ping.pubkey, state: ping.content, t: ping.created_at })
   }
 
-  return { who: null, guest: true, session: ping.pubkey, state: ping.content, t: ping.created_at }
+  return withSound({ who: null, guest: true, session: ping.pubkey, state: ping.content, t: ping.created_at })
+}
+
+function withSound(signal) {
+  const sound = soundIn(signal.state)
+  return sound ? { ...signal, state: 'sound', sound } : signal
 }
 
 // Everyone heard from lately, by throwaway key.
