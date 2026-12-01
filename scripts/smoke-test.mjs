@@ -27,6 +27,7 @@ const PAGES = [
   '/about',
   '/directory',
   '/gm',
+  '/chat',
   '/create/welcome',
   '/create/recovery-phrase',
   '/create/relays',

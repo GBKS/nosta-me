@@ -1,0 +1,560 @@
+<script setup>
+import { ref, shallowRef, reactive, computed, nextTick, onMounted, onBeforeUnmount } from 'vue'
+import { useSessionStore } from '@/stores/session'
+import { decodeRoomKey, openRoom, roomLink, messageTemplate, wrap, nameOf, MAX_TEXT } from '@/helpers/chat/room.js'
+import { createConversation, addInner, removeMessage, blocksOf } from '@/helpers/chat/conversation.js'
+import { connectRoom } from '@/helpers/chat/connection.js'
+import { rememberRoom, setReturnRoom } from '@/helpers/chat/rooms.js'
+import { problemText, shortKey } from '@/helpers/chat/text.js'
+import { sign } from '@/helpers/gm/publisher.js'
+import * as sounds from '@/helpers/gm/sounds.js'
+import analytics from '@/helpers/analytics.js'
+
+/*
+
+A chat room: the history, new messages as they arrive, and a box to write
+in. What you send shows up right away and is taken back if no relay takes
+it. gm and gn become sunrises (see ChatRise).
+
+ */
+
+const props = defineProps({
+  code: String,
+  night: Boolean,
+  created: Object // the signed name of a room that was just created
+})
+
+const emit = defineEmits(['leave'])
+
+const sessionStore = useSessionStore()
+const viewer = computed(() => sessionStore.isLoggedIn && sessionStore.publicKey ? sessionStore.publicKey : null)
+
+const room = openRoom(decodeRoomKey(props.code))
+const conversation = createConversation()
+
+const version = ref(0) // bumped whenever the conversation changes
+const loaded = ref(false)
+const text = ref('')
+const busy = ref(false)
+const toast = ref('')
+const copied = ref(false)
+const muted = ref(false)
+const scroller = ref(null)
+const profiles = reactive({})
+const fresh = shallowRef(new Set()) // ids of messages that arrived while you were here
+
+let connection = null
+let toastTimer = null
+
+const blocks = computed(() => {
+  version.value
+  return blocksOf(conversation.messages)
+})
+
+const roomName = computed(() => {
+  version.value
+  return conversation.about ? nameOf(conversation.about) : ''
+})
+
+const loginLink = { path: '/login/options', query: { next: '/chat' } }
+
+function profileOf(pubkey) {
+  return profiles[pubkey] || { name: shortKey(pubkey), picture: '' }
+}
+
+function storeProfile(event) {
+  let content
+  try {
+    content = JSON.parse(event.content)
+  } catch(error) {
+    return
+  }
+  if(!content || typeof content != 'object') return
+  const old = profiles[event.pubkey]
+  if(old && old.t >= event.created_at) return
+
+  const picture = typeof content.picture == 'string' && /^https:\/\//i.test(content.picture) ? content.picture : ''
+  const name = [content.display_name, content.displayName, content.name].find(value => typeof value == 'string' && value.trim()) || ''
+  profiles[event.pubkey] = { name: name.trim().slice(0, 40) || shortKey(event.pubkey), picture, t: event.created_at }
+}
+
+function showToast(value) {
+  toast.value = value
+  clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => { toast.value = '' }, 5000)
+}
+
+function isNearBottom() {
+  const element = scroller.value
+  return !element || element.scrollHeight - element.scrollTop - element.clientHeight < 160
+}
+
+function scrollToBottom(smooth = true) {
+  nextTick(() => {
+    const element = scroller.value
+    if(element) element.scrollTo({ top: element.scrollHeight, behavior: smooth ? 'smooth' : 'auto' })
+  })
+}
+
+function markFresh(id) {
+  const next = new Set(fresh.value)
+  next.add(id)
+  fresh.value = next
+}
+
+// An inner event from the relays. Live ones get a sound.
+function onInner(inner, live) {
+  const stick = isNearBottom()
+  const result = addInner(conversation, inner)
+  if(!result) return
+
+  if(result == 'about') {
+    rememberRoom(props.code, nameOf(inner))
+  } else {
+    connection.loadProfiles([inner.pubkey])
+    if(live) {
+      markFresh(result.id)
+      if(!result.greeting) sounds.chime(1, 0.04)
+    }
+  }
+
+  version.value++
+  if(live && stick) scrollToBottom()
+}
+
+function onLoaded() {
+  loaded.value = true
+  scrollToBottom(false)
+}
+
+// Signs, shows and publishes something said in the room.
+async function send(value) {
+  const content = String(value || '').trim()
+  if(!content || busy.value) return
+
+  busy.value = true
+  let inner
+  try {
+    inner = await sign(messageTemplate(room, content))
+  } catch(error) {
+    busy.value = false
+    showToast(problemText(error.message))
+    return
+  }
+
+  const message = addInner(conversation, inner, { pending: true })
+  busy.value = false
+  if(!message) return
+  if(value === text.value) text.value = ''
+  markFresh(message.id)
+  version.value++
+  scrollToBottom()
+  analytics.track('chat-send', { type: message.greeting || 'text' })
+
+  const accepted = await connection.publish(wrap(room, inner))
+  if(accepted == 0) {
+    removeMessage(conversation, message.id)
+    if(!text.value) text.value = content
+    showToast(problemText('no-relay'))
+  } else {
+    message.pending = false
+  }
+  version.value++
+}
+
+function onKeydown(event) {
+  if(event.key == 'Enter' && !event.shiftKey && !event.isComposing) {
+    event.preventDefault()
+    send(text.value)
+  }
+}
+
+function logIn() {
+  setReturnRoom(props.code)
+}
+
+async function copyLink() {
+  const link = roomLink(room, window.location.origin)
+  try {
+    await navigator.clipboard.writeText(link)
+    copied.value = true
+    setTimeout(() => { copied.value = false }, 2500)
+  } catch(error) {
+    window.prompt('Copy this link and send it to your friends:', link)
+  }
+}
+
+function toggleMute() {
+  muted.value = !muted.value
+  sounds.setMuted(muted.value)
+}
+
+function timeOf(t) {
+  return new Date(t * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+}
+
+onMounted(async () => {
+  muted.value = sounds.isMuted()
+  rememberRoom(props.code)
+  connection = connectRoom(room, { onInner, onLoaded, onProfile: storeProfile })
+  if(viewer.value) connection.loadProfiles([viewer.value])
+
+  // A room that was just created: its name goes out first
+  if(props.created) {
+    addInner(conversation, props.created)
+    rememberRoom(props.code, nameOf(props.created))
+    version.value++
+    const accepted = await connection.publish(wrap(room, props.created))
+    if(accepted == 0) showToast("Couldn't reach any relay to save the room's name.")
+  }
+})
+
+onBeforeUnmount(() => {
+  clearTimeout(toastTimer)
+  if(connection) connection.close()
+})
+</script>
+
+<template>
+  <div class="chat-room">
+    <div class="bar">
+      <button class="back" aria-label="All rooms" title="All rooms" @click="emit('leave')">‹</button>
+      <h1>{{ roomName || (loaded ? 'Unnamed room' : '…') }}</h1>
+      <button class="invite" @click="copyLink">{{ copied ? 'Link copied' : 'Invite' }}</button>
+      <button
+        class="mute"
+        :aria-label="muted ? 'Turn sound on' : 'Turn sound off'"
+        :title="muted ? 'Sound off' : 'Sound on'"
+        @click="toggleMute"
+      >{{ muted ? '🔇' : '🔊' }}</button>
+    </div>
+
+    <div ref="scroller" class="messages">
+      <div class="inner">
+        <p v-if="!loaded" class="quiet">Opening the room…</p>
+        <p v-else-if="!blocks.length" class="quiet">Nobody has said anything yet. Say gm, or send the link to a friend with Invite.</p>
+
+        <template v-for="(block, index) in blocks" :key="block.key">
+          <ChatRise
+            v-if="block.type == 'rise'"
+            :block="block"
+            :fresh="fresh"
+            :profileOf="profileOf"
+            :viewer="viewer"
+            :busy="busy"
+            :last="index == blocks.length - 1"
+            @join="send(block.greeting == 'gn' ? 'gn 🌙' : 'gm ☀️')"
+          />
+          <div v-else class="group" :class="{ '-mine': block.pubkey == viewer }">
+            <NuxtLink class="avatar" :to="'/' + block.pubkey" :title="profileOf(block.pubkey).name">
+              <img v-if="profileOf(block.pubkey).picture" :src="profileOf(block.pubkey).picture" alt="" loading="lazy" referrerpolicy="no-referrer">
+            </NuxtLink>
+            <div class="bubbles">
+              <div class="who">{{ profileOf(block.pubkey).name }} · {{ timeOf(block.messages[0].t) }}</div>
+              <div
+                v-for="message in block.messages"
+                :key="message.id"
+                class="bubble"
+                :class="{ '-fresh': fresh.has(message.id), '-pending': message.pending }"
+              >{{ message.text }}</div>
+            </div>
+          </div>
+        </template>
+      </div>
+    </div>
+
+    <div class="composer">
+      <template v-if="viewer">
+        <button class="quick" :disabled="busy" :title="night ? 'Say gn' : 'Say gm'" @click="send(night ? 'gn 🌙' : 'gm ☀️')">{{ night ? '🌙' : '☀️' }}</button>
+        <textarea
+          v-model="text"
+          rows="1"
+          :maxlength="MAX_TEXT"
+          placeholder="Say something"
+          aria-label="Message"
+          @keydown="onKeydown"
+        />
+        <button class="send" :disabled="busy || !text.trim()" @click="send(text)">Send</button>
+      </template>
+      <NuxtLink v-else class="login" :to="loginLink" @click="logIn">Log in to join in</NuxtLink>
+    </div>
+
+    <Transition name="toast">
+      <div v-if="toast" class="toast" role="status">{{ toast }}</div>
+    </Transition>
+  </div>
+</template>
+
+<style scoped lang="scss">
+
+.chat-room {
+  position: absolute;
+  box-sizing: border-box;
+
+  *, *::before, *::after {
+    box-sizing: border-box;
+  }
+
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  padding-top: 70px;
+
+  .bar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    max-width: 760px;
+    margin: 0 auto;
+    padding: 0 15px 10px 15px;
+
+    h1 {
+      color: white;
+      flex-grow: 1;
+      min-width: 0;
+      margin: 0;
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+      font-family: 'PoetsenOne';
+      font-size: 28px;
+      text-shadow: 0 2px 12px rgba(0, 0, 0, 0.3);
+    }
+
+    button {
+      flex-shrink: 0;
+      height: 38px;
+      border: 0;
+      border-radius: 999px;
+      font-size: 15px;
+      font-weight: 700;
+      color: white;
+      background: rgba(8, 10, 32, 0.45);
+      cursor: pointer;
+      transition: background 150ms $ease;
+
+      &:hover {
+        background: rgba(8, 10, 32, 0.7);
+      }
+    }
+
+    .back, .mute {
+      width: 38px;
+      font-size: 22px;
+      line-height: 1;
+    }
+
+    .mute {
+      font-size: 16px;
+    }
+
+    .invite {
+      padding: 0 18px;
+    }
+
+    @include media-query(small) {
+      h1 {
+        font-size: 22px;
+      }
+    }
+  }
+
+  .messages {
+    flex-grow: 1;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+
+    .inner {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      max-width: 760px;
+      min-height: 100%;
+      margin: 0 auto;
+      padding: 20px 15px;
+      justify-content: flex-end;
+    }
+  }
+
+  .quiet {
+    color: white;
+    margin: auto 0 0 0;
+    padding: 14px 20px;
+    border-radius: 20px;
+    align-self: center;
+    text-align: center;
+    background: rgba(8, 10, 32, 0.45);
+  }
+
+  .group {
+    display: flex;
+    gap: 10px;
+    align-items: flex-end;
+    max-width: 85%;
+
+    .avatar {
+      flex-shrink: 0;
+      width: 36px;
+      height: 36px;
+      border-radius: 50%;
+      overflow: hidden;
+      background: linear-gradient(135deg, #8a7ad8, #4a3f8a);
+
+      img {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+      }
+    }
+
+    .bubbles {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 4px;
+      min-width: 0;
+    }
+
+    .who {
+      margin: 0 0 2px 14px;
+      font-size: 12px;
+      font-weight: 700;
+      opacity: 0.8;
+      text-shadow: 0 1px 6px rgba(0, 0, 0, 0.4);
+    }
+
+    .bubble {
+      max-width: 100%;
+      padding: 10px 16px;
+      border-radius: 20px 20px 20px 6px;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      line-height: 1.4;
+      color: #1a1a2e;
+      background: rgba(255, 255, 255, 0.92);
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
+      transform-origin: 0 100%;
+
+      &.-fresh {
+        animation: bubble-in 420ms cubic-bezier(0.3, 1.6, 0.5, 1);
+      }
+
+      &.-pending {
+        opacity: 0.6;
+      }
+    }
+
+    &.-mine {
+      align-self: flex-end;
+      flex-direction: row-reverse;
+
+      .bubbles {
+        align-items: flex-end;
+      }
+
+      .who {
+        margin: 0 14px 2px 0;
+      }
+
+      .bubble {
+        border-radius: 20px 20px 6px 20px;
+        color: #4a2600;
+        background: linear-gradient(180deg, #ffe7a6, #ffc766);
+        transform-origin: 100% 100%;
+      }
+    }
+  }
+
+  .composer {
+    display: flex;
+    gap: 8px;
+    align-items: flex-end;
+    width: 100%;
+    max-width: 760px;
+    margin: 0 auto;
+    padding: 10px 15px 18px 15px;
+
+    textarea {
+      flex-grow: 1;
+      min-width: 0;
+      max-height: 140px;
+      padding: 13px 18px;
+      border: 0;
+      border-radius: 24px;
+      resize: none;
+      field-sizing: content;
+      font: inherit;
+      font-size: 16px;
+      color: #1a1a2e;
+      background: rgba(255, 255, 255, 0.95);
+      box-shadow: 0 6px 24px rgba(0, 0, 0, 0.18);
+    }
+
+    button, .login {
+      flex-shrink: 0;
+      height: 48px;
+      border: 0;
+      border-radius: 999px;
+      font-size: 16px;
+      font-weight: 800;
+      cursor: pointer;
+      text-decoration: none;
+      transition: transform 150ms $ease, opacity 150ms $ease;
+
+      &:hover {
+        transform: scale(1.05);
+      }
+
+      &:disabled {
+        opacity: 0.5;
+        transform: none;
+        cursor: default;
+      }
+    }
+
+    .quick {
+      width: 48px;
+      font-size: 22px;
+      background: rgba(8, 10, 32, 0.45);
+    }
+
+    .send, .login {
+      padding: 0 22px;
+      color: #4a2600;
+      background: linear-gradient(180deg, #ffe08a, #ffb23e);
+    }
+
+    .login {
+      display: flex;
+      align-items: center;
+      margin: 0 auto;
+    }
+  }
+
+  .toast {
+    position: absolute;
+    left: 50%;
+    bottom: 90px;
+    transform: translateX(-50%);
+    max-width: calc(100% - 30px);
+    padding: 12px 20px;
+    border-radius: 16px;
+    background: rgba(8, 10, 32, 0.85);
+  }
+}
+
+.toast-enter-active, .toast-leave-active {
+  transition: opacity 250ms $ease;
+}
+
+.toast-enter-from, .toast-leave-to {
+  opacity: 0;
+}
+
+@keyframes bubble-in {
+  from { transform: scale(0.4); opacity: 0; }
+  to { transform: scale(1); opacity: 1; }
+}
+
+</style>
