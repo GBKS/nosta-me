@@ -1,7 +1,7 @@
 <script setup>
 import { ref, shallowRef, reactive, computed, watch, nextTick, inject, onMounted, onBeforeUnmount } from 'vue'
 import { useSessionStore, LOGIN_TYPE } from '@/stores/session'
-import { decodeRoomKey, openRoom, roomLink, messageTemplate, reactionTemplate, wrap, nameOf, MAX_TEXT, REACTIONS, MAX_SIZE, FUSES, SNAIL_DELAY } from '@/helpers/chat/room.js'
+import { decodeRoomKey, openRoom, roomLink, messageTemplate, reactionTemplate, wrap, nameOf, MAX_TEXT, REACTIONS, MAX_SIZE, FUSES, SNAIL_DELAY, LOOKS } from '@/helpers/chat/room.js'
 import { createConversation, addInner, removeMessage, blocksOf, reactionsOf, explode, arrived, arrivalOf } from '@/helpers/chat/conversation.js'
 import { playTemplate, tracksOf, latestPlay, onAir } from '@/helpers/chat/playlist.js'
 import { connectRoom } from '@/helpers/chat/connection.js'
@@ -29,7 +29,8 @@ its fuse burns down. ✏️ turns the sky into a chalkboard everyone can
 scribble on (see ChatScribble). 🎛️ opens the soundboard: silly sounds
 everyone in the room hears right then, sent along with the presence
 signals. Messages can be sent by pigeon, snail or dino (the ✨ menu, which
-also arms TNT); a snail takes a minute, crawling along the bottom.
+also arms TNT); a snail takes a minute, crawling along the bottom. The
+same menu picks how your bubbles look, which sticks until you change it.
 
  */
 
@@ -70,6 +71,20 @@ const fuse = ref(0) // seconds of fuse for the next message, 0 for none
 let chargeTimer = null
 const carrier = ref(null) // the animal carrying the next message
 const sendAsOpen = ref(false)
+
+// How your bubbles look; remembered for all rooms
+const LOOK_STORAGE = 'chatLook'
+const LOOK_NAMES = { classic: 'Classic', comic: 'Comic', neon: 'Neon', sticky: 'Sticky note', holo: 'Holo', pixel: 'Pixel' }
+const look = ref('classic')
+
+function pickLook(value) {
+  look.value = LOOKS.includes(value) ? value : 'classic'
+  try {
+    localStorage.setItem(LOOK_STORAGE, look.value)
+  } catch(error) {
+    // Private mode; it just won't be remembered
+  }
+}
 
 // The chalkboard
 const strokes = shallowRef([])
@@ -380,7 +395,7 @@ async function send(value) {
   if(fromQuick && button) wobble(button)
   let inner
   try {
-    inner = await sign(messageTemplate(room, content, undefined, { fuse: fromQuick ? 0 : fuse.value, by: fromQuick ? null : carrier.value }))
+    inner = await sign(messageTemplate(room, content, undefined, { fuse: fromQuick ? 0 : fuse.value, by: fromQuick ? null : carrier.value, look: look.value }))
   } catch(error) {
     busy.value = false
     showToast(problemText(error.message))
@@ -399,7 +414,7 @@ async function send(value) {
   markFresh(message.id)
   version.value++
   scrollToBottom()
-  analytics.track('chat-send', { type: message.greeting || (message.video ? 'video' : 'text'), tnt: message.expires ? 'yes' : 'no', by: message.by || 'none' })
+  analytics.track('chat-send', { type: message.greeting || (message.video ? 'video' : 'text'), tnt: message.expires ? 'yes' : 'no', by: message.by || 'none', look: message.look })
 
   const accepted = await connection.publish(wrap(room, inner))
   if(accepted == 0) {
@@ -733,6 +748,11 @@ function timeOf(t) {
 
 onMounted(async () => {
   muted.value = sounds.isMuted()
+  try {
+    pickLook(localStorage.getItem(LOOK_STORAGE) || 'classic')
+  } catch(error) {
+    // Classic it is
+  }
   rememberRoom(props.code)
   connection = connectRoom(room, { onInner, onLoaded, onProfile: storeProfile, onSignal, onStroke })
   if(viewer.value) connection.loadProfiles([viewer.value])
@@ -880,7 +900,7 @@ onBeforeUnmount(() => {
                 <div
                   v-arrive="arrival(message)"
                   class="bubble"
-                  :class="{ '-pending': message.pending, '-tnt': message.expires, '-sizzle': message.expires && message.expires - clock <= 10, '-picking': picking == message.id }"
+                  :class="['-look-' + message.look, { '-pending': message.pending, '-tnt': message.expires, '-sizzle': message.expires && message.expires - clock <= 10, '-picking': picking == message.id }]"
                   :data-id="message.id"
                   @click="togglePicker(message)"
                 >
@@ -1011,6 +1031,18 @@ onBeforeUnmount(() => {
           @click="fuse = seconds"
         ><span class="emoji">💣</span>{{ fuseLabel(seconds) }}</button>
       </div>
+      <div class="row looks" role="group" aria-label="Your bubbles">
+        <button
+          v-for="value in LOOKS"
+          :key="value"
+          v-squash
+          class="look"
+          :class="{ '-on': look == value }"
+          :aria-pressed="look == value"
+          :title="LOOK_NAMES[value] + ' bubbles, until you change it'"
+          @click="pickLook(value)"
+        ><span class="sample" :class="'-look-' + value">Aa</span>{{ LOOK_NAMES[value] }}</button>
+      </div>
     </div>
 
     <div v-if="!drawing" class="composer">
@@ -1045,6 +1077,76 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped lang="scss">
+
+// The bubble looks, for bubbles and the samples in the menu
+@mixin bubble-looks {
+  &.-look-comic {
+    font-family: 'PoetsenOne';
+    color: #1a1a2e;
+    background:
+      radial-gradient(rgba(26, 26, 46, 0.12) 1.2px, transparent 1.4px) 0 0 / 7px 7px,
+      white;
+    border: 3px solid #1a1a2e;
+    box-shadow: 4px 4px 0 #1a1a2e;
+    rotate: -1deg;
+  }
+
+  &.-look-neon {
+    color: white;
+    background: rgba(12, 8, 34, 0.88);
+    border: 2px solid #ff5ad8;
+    box-shadow: 0 0 12px rgba(255, 90, 216, 0.8), inset 0 0 10px rgba(255, 90, 216, 0.45);
+    text-shadow: 0 0 6px #ff9ae8;
+  }
+
+  &.-look-sticky {
+    position: relative;
+    color: #4a3a00;
+    background: linear-gradient(180deg, #fff59a, #ffe95c);
+    border-radius: 3px;
+    box-shadow: 0 8px 14px rgba(0, 0, 0, 0.25);
+    rotate: 1.2deg;
+
+    &::before {
+      content: '';
+      position: absolute;
+      top: -8px;
+      left: 50%;
+      width: 42px;
+      height: 14px;
+      margin-left: -21px;
+      background: rgba(255, 255, 255, 0.55);
+      rotate: -4deg;
+    }
+  }
+
+  &.-look-holo {
+    color: #2a1a4a;
+    background: linear-gradient(120deg, #ffd6f5, #c9f2ff, #d9ffd6, #fff3c4, #ffd6f5) 0 50% / 300% 300%;
+    border: 1px solid rgba(255, 255, 255, 0.9);
+    box-shadow: 0 4px 18px rgba(201, 242, 255, 0.5);
+    animation: holo-shift 6s linear infinite;
+
+    @media (prefers-reduced-motion: reduce) {
+      animation: none;
+    }
+  }
+
+  &.-look-pixel {
+    margin: 4px;
+    border-radius: 0;
+    font-family: ui-monospace, 'SFMono-Regular', Menlo, monospace;
+    color: #1a1a2e;
+    background: white;
+    box-shadow: 4px 0 0 #1a1a2e, -4px 0 0 #1a1a2e, 0 4px 0 #1a1a2e, 0 -4px 0 #1a1a2e, 4px 4px 0 4px rgba(26, 26, 46, 0.35);
+  }
+}
+
+@keyframes holo-shift {
+  to {
+    background-position: 300% 50%;
+  }
+}
 
 .chat-room {
   position: absolute;
@@ -1125,6 +1227,28 @@ onBeforeUnmount(() => {
       height: 1px;
       overflow: hidden;
       clip: rect(0 0 0 0);
+    }
+  }
+
+  .send-as .looks {
+    .look {
+      gap: 8px;
+      padding-left: 6px;
+    }
+
+    .sample {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 34px;
+      height: 24px;
+      border-radius: 12px;
+      font-size: 12px;
+      font-weight: 800;
+      color: #1a1a2e;
+      background: rgba(255, 255, 255, 0.92);
+
+      @include bubble-looks;
     }
   }
 
@@ -1723,6 +1847,11 @@ onBeforeUnmount(() => {
             repeating-linear-gradient(45deg, #2a1a10 0 8px, #ffb23e 8px 16px) border-box;
         }
       }
+    }
+
+    // Bubble looks, mine or not. TNT keeps its hazard stripes.
+    .bubble:not(.-tnt) {
+      @include bubble-looks;
     }
   }
 

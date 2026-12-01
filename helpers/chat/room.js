@@ -42,6 +42,9 @@ export const FUSES = [30, 300, 3600]
 export const ANIMALS = ['pigeon', 'snail', 'dino']
 export const SNAIL_DELAY = 60
 
+// How your bubbles look. 'classic' is the plain one and needs no tag.
+export const LOOKS = ['classic', 'comic', 'neon', 'sticky', 'holo', 'pixel']
+
 export const MAX_TEXT = 2000
 export const MAX_NAME = 60
 
@@ -88,9 +91,10 @@ export function roomLink(room, origin) {
 // A message. With a fuse it's TNT: it blows up that many seconds later,
 // and relays that know NIP-40 drop it then too. `by` has an animal carry
 // it in; a snail takes SNAIL_DELAY to get there (and a fuse only starts
-// burning once it has).
-export function messageTemplate(room, text, now = Math.floor(Date.now() / 1000), { fuse = 0, by = null } = {}) {
+// burning once it has). `look` dresses the bubble up.
+export function messageTemplate(room, text, now = Math.floor(Date.now() / 1000), { fuse = 0, by = null, look = null } = {}) {
   const tags = [['room', room.pubkey]]
+  if(LOOKS.includes(look) && look != 'classic') tags.push(['look', look])
   const animal = ANIMALS.includes(by) ? by : null
   if(animal) tags.push(['by', animal])
   if(FUSES.includes(fuse)) tags.push(['expiration', String(now + fuse + (animal == 'snail' ? SNAIL_DELAY : 0))])
