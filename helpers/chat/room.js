@@ -28,7 +28,8 @@ export const ROOM_RELAYS = ['wss://nos.lol', 'wss://relay.ditto.pub', 'wss://nos
 // Kinds of inner events.
 export const INNER = {
   MESSAGE: 9, // a chat message, text in content
-  ABOUT: 41 // the room's name, as JSON in content
+  ABOUT: 41, // the room's name, as JSON in content
+  PLAY: 8644 // what the room's player is playing, see playlist.js
 }
 
 export const MAX_TEXT = 2000
