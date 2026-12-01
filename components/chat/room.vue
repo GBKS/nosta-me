@@ -1,8 +1,8 @@
 <script setup>
 import { ref, shallowRef, reactive, computed, watch, nextTick, inject, onMounted, onBeforeUnmount } from 'vue'
 import { useSessionStore, LOGIN_TYPE } from '@/stores/session'
-import { decodeRoomKey, openRoom, roomLink, messageTemplate, reactionTemplate, wrap, nameOf, MAX_TEXT, REACTIONS, MAX_SIZE, FUSES } from '@/helpers/chat/room.js'
-import { createConversation, addInner, removeMessage, blocksOf, reactionsOf, explode } from '@/helpers/chat/conversation.js'
+import { decodeRoomKey, openRoom, roomLink, messageTemplate, reactionTemplate, wrap, nameOf, MAX_TEXT, REACTIONS, MAX_SIZE, FUSES, SNAIL_DELAY } from '@/helpers/chat/room.js'
+import { createConversation, addInner, removeMessage, blocksOf, reactionsOf, explode, arrived, arrivalOf } from '@/helpers/chat/conversation.js'
 import { playTemplate, tracksOf, latestPlay, onAir } from '@/helpers/chat/playlist.js'
 import { connectRoom } from '@/helpers/chat/connection.js'
 import { rememberRoom, setReturnRoom } from '@/helpers/chat/rooms.js'
@@ -28,7 +28,8 @@ reaction. The 💣 next to the box arms TNT: the next message blows up after
 its fuse burns down. ✏️ turns the sky into a chalkboard everyone can
 scribble on (see ChatScribble). 🎛️ opens the soundboard: silly sounds
 everyone in the room hears right then, sent along with the presence
-signals.
+signals. Messages can be sent by pigeon, snail or dino (the ✨ menu, which
+also arms TNT); a snail takes a minute, crawling along the bottom.
 
  */
 
@@ -67,6 +68,8 @@ const picking = ref(null) // the message whose reaction picker is open
 const charge = ref(null) // { emoji, size } while an emoji is held down
 const fuse = ref(0) // seconds of fuse for the next message, 0 for none
 let chargeTimer = null
+const carrier = ref(null) // the animal carrying the next message
+const sendAsOpen = ref(false)
 
 // The chalkboard
 const strokes = shallowRef([])
@@ -88,9 +91,68 @@ const myLimiter = createLimiter()
 const vArrive = {
   mounted(element, { value }) {
     if(!value) return
+    if(value == 'pigeon' || value == 'dino' || value == 'snail') return deliver(element, value)
     if(value == 'mine') launch(element)
     else pop(element, { origin: '0 100%' })
   }
+}
+
+// An animal brings the message in: the bubble shows up when it gets there.
+function deliver(element, animal) {
+  if(!fx) return pop(element, { origin: '0 100%' })
+  const { x, y } = centerOf(element)
+
+  if(animal == 'snail') {
+    pop(element, { origin: '0 100%' })
+    fx.lettering({ x, y: y - 24, text: '🐌 delivered!', size: 24, tilt: -6, color: '#b8ffb0', rise: 20 })
+    return
+  }
+
+  element.style.opacity = '0'
+  const show = () => {
+    element.style.opacity = ''
+    pop(element, { from: animal == 'dino' ? 0.2 : 0.5, origin: '50% 100%' })
+  }
+
+  if(animal == 'pigeon') {
+    fx.fly({
+      from: { x: window.innerWidth + 40, y: Math.max(40, y - 200) },
+      to: { x, y: y - 10 },
+      emoji: '🕊️',
+      size: 46,
+      duration: 800,
+      onArrive() {
+        show()
+        fx.particles({ x, y: y - 10, items: ['🪶'], count: 3, size: 18, speed: 160, gravity: 300 })
+        fx.fly({ from: { x, y: y - 10 }, to: { x: -60, y: Math.max(-60, y - 320) }, emoji: '🕊️', size: 46, duration: 900 })
+      }
+    })
+    return
+  }
+
+  // Dino: drops in from above and lands hard
+  fx.fly({
+    from: { x, y: -120 },
+    to: { x, y: y - 20 },
+    emoji: '🦖',
+    size: 72,
+    duration: 520,
+    fall: true,
+    onArrive() {
+      show()
+      fx.burst({ x, y: y + 10, size: 150, color: '#b8ffb0', spikes: 9 })
+      fx.lettering({ x, y: y - 50, text: 'STOMP!', size: 46, tilt: 6, color: '#7dffa8' })
+      shake(roomElement.value, 16)
+      fx.fly({ from: { x, y: y - 20 }, to: { x: x + (x > window.innerWidth / 2 ? -1 : 1) * 260, y: window.innerHeight + 120 }, emoji: '🦖', size: 72, duration: 700, lift: 120, vanish: true })
+    }
+  })
+}
+
+// How a message shows up: animated only if it arrived while you were here
+function arrival(message) {
+  if(!fresh.value.has(message.id)) return null
+  if(message.by) return message.by
+  return message.pubkey == viewer.value ? 'mine' : 'theirs'
 }
 
 let connection = null
@@ -202,15 +264,18 @@ const vFace = {
 const minute = computed(() => clock.value - clock.value % 60)
 const shownStrokes = computed(() => visibleStrokes(strokes.value, minute.value))
 
-const blocks = computed(() => {
+// What's here and what's still on its way (snails)
+const arrivals = ref(0) // bumped when a snail gets there
+const delivery = computed(() => {
   version.value
-  return blocksOf(conversation.messages)
+  arrivals.value
+  return arrived(conversation.messages)
 })
 
-const tracks = computed(() => {
-  version.value
-  return tracksOf(conversation.messages)
-})
+const blocks = computed(() => blocksOf(delivery.value.here))
+const coming = computed(() => delivery.value.coming)
+
+const tracks = computed(() => tracksOf(delivery.value.here))
 
 const latest = computed(() => {
   version.value
@@ -315,7 +380,7 @@ async function send(value) {
   if(fromQuick && button) wobble(button)
   let inner
   try {
-    inner = await sign(messageTemplate(room, content, undefined, { fuse: fromQuick ? 0 : fuse.value }))
+    inner = await sign(messageTemplate(room, content, undefined, { fuse: fromQuick ? 0 : fuse.value, by: fromQuick ? null : carrier.value }))
   } catch(error) {
     busy.value = false
     showToast(problemText(error.message))
@@ -326,11 +391,15 @@ async function send(value) {
   busy.value = false
   if(!message) return
   if(value === text.value) text.value = ''
-  if(message.expires) fuse.value = 0
+  if(!fromQuick) {
+    fuse.value = 0
+    carrier.value = null
+    sendAsOpen.value = false
+  }
   markFresh(message.id)
   version.value++
   scrollToBottom()
-  analytics.track('chat-send', { type: message.greeting || (message.video ? 'video' : 'text'), tnt: message.expires ? 'yes' : 'no' })
+  analytics.track('chat-send', { type: message.greeting || (message.video ? 'video' : 'text'), tnt: message.expires ? 'yes' : 'no', by: message.by || 'none' })
 
   const accepted = await connection.publish(wrap(room, inner))
   if(accepted == 0) {
@@ -457,9 +526,34 @@ function celebrate(reaction) {
 
 // TNT
 
-function cycleFuse() {
-  const i = FUSES.indexOf(fuse.value)
-  fuse.value = i == FUSES.length - 1 ? 0 : FUSES[i + 1]
+// Sending as: who carries it, and TNT
+
+const CARRIERS = [
+  { by: null, emoji: '💬', label: 'Just send' },
+  { by: 'pigeon', emoji: '🕊️', label: 'Pigeon' },
+  { by: 'snail', emoji: '🐌', label: 'Snail (1 min)' },
+  { by: 'dino', emoji: '🦖', label: 'Dino' }
+]
+
+const sendAsLabel = computed(() => {
+  const animal = CARRIERS.find(option => option.by && option.by == carrier.value)
+  const parts = []
+  if(animal) parts.push(animal.emoji)
+  if(fuse.value) parts.push('💣')
+  return parts.join('') || '✨'
+})
+
+const sendAsText = computed(() => {
+  const animal = CARRIERS.find(option => option.by && option.by == carrier.value)
+  const parts = []
+  if(animal) parts.push('By ' + animal.label.replace(' (1 min)', '').toLowerCase())
+  if(fuse.value) parts.push('blows up after ' + fuseLabel(fuse.value))
+  return parts.join(', ')
+})
+
+// Where a snail is on its way across, 0 to 100
+function snailProgress(message) {
+  return Math.min(100, Math.max(0, (clock.value - message.t) / SNAIL_DELAY * 100))
 }
 
 function fuseLabel(seconds) {
@@ -648,6 +742,11 @@ onMounted(async () => {
   ticker = setInterval(() => {
     clock.value = Math.floor(Date.now() / 1000)
     blowUp(clock.value)
+    if(coming.value.some(message => arrivalOf(message) <= clock.value)) {
+      const stick = isNearBottom()
+      arrivals.value++
+      if(stick) scrollToBottom()
+    }
   }, 1000)
   document.addEventListener('visibilitychange', onVisibility)
   window.addEventListener('pagehide', onPageHide)
@@ -779,7 +878,7 @@ onBeforeUnmount(() => {
               <div class="who">{{ profileOf(block.pubkey).name }} · {{ timeOf(block.messages[0].t) }}</div>
               <template v-for="message in block.messages" :key="message.id">
                 <div
-                  v-arrive="fresh.has(message.id) ? (message.pubkey == viewer ? 'mine' : 'theirs') : null"
+                  v-arrive="arrival(message)"
                   class="bubble"
                   :class="{ '-pending': message.pending, '-tnt': message.expires, '-sizzle': message.expires && message.expires - clock <= 10, '-picking': picking == message.id }"
                   :data-id="message.id"
@@ -873,22 +972,64 @@ onBeforeUnmount(() => {
       </span>
     </div>
 
-    <div v-else class="composer">
+    <div v-if="coming.length" class="deliveries" aria-live="polite">
+      <div
+        v-for="message in coming"
+        :key="message.id"
+        class="snail"
+        :style="{ left: `calc(${snailProgress(message)}% - ${snailProgress(message) * 0.7}px)` }"
+        :title="`A letter from ${profileOf(message.pubkey).name}, by snail`"
+      >
+        <span class="letter" aria-hidden="true">✉️</span>
+        <span class="body" aria-hidden="true">🐌</span>
+        <span class="from">
+          <img v-if="profileOf(message.pubkey).picture" :src="profileOf(message.pubkey).picture" alt="" referrerpolicy="no-referrer">
+        </span>
+        <span class="visually-hidden">A letter from {{ profileOf(message.pubkey).name }} is on its way by snail</span>
+      </div>
+    </div>
+
+    <div v-if="sendAsOpen && viewer && !drawing" class="send-as">
+      <div class="row" role="group" aria-label="Send by">
+        <button
+          v-for="option in CARRIERS"
+          :key="option.label"
+          v-squash
+          :class="{ '-on': carrier == option.by }"
+          :aria-pressed="carrier == option.by"
+          @click="carrier = option.by"
+        ><span class="emoji">{{ option.emoji }}</span>{{ option.label }}</button>
+      </div>
+      <div class="row" role="group" aria-label="TNT">
+        <button v-squash :class="{ '-on': !fuse }" :aria-pressed="!fuse" @click="fuse = 0"><span class="emoji">🧯</span>No TNT</button>
+        <button
+          v-for="seconds in FUSES"
+          :key="seconds"
+          v-squash
+          :class="{ '-on': fuse == seconds }"
+          :aria-pressed="fuse == seconds"
+          @click="fuse = seconds"
+        ><span class="emoji">💣</span>{{ fuseLabel(seconds) }}</button>
+      </div>
+    </div>
+
+    <div v-if="!drawing" class="composer">
       <template v-if="viewer">
         <button ref="quickButton" v-squash class="quick" :disabled="busy" :title="night ? 'Say gn' : 'Say gm'" @click="send(night ? 'gn 🌙' : 'gm ☀️')">{{ night ? '🌙' : '☀️' }}</button>
         <button
           v-squash
           class="tnt"
-          :class="{ '-armed': fuse }"
-          :aria-label="fuse ? `TNT on: the next message blows up after ${fuseLabel(fuse)}. Tap for longer or off.` : 'Make the next message TNT'"
-          :title="fuse ? `Blows up after ${fuseLabel(fuse)}` : 'TNT: the next message blows up after a while'"
-          @click="cycleFuse"
-        >💣<span v-if="fuse">{{ fuseLabel(fuse) }}</span></button>
+          :class="{ '-armed': fuse || carrier }"
+          :aria-expanded="sendAsOpen"
+          :aria-label="sendAsText ? 'Send as: ' + sendAsText + '. Change' : 'Send by animal, or as TNT'"
+          :title="sendAsText || 'Send by animal, or as TNT'"
+          @click="sendAsOpen = !sendAsOpen"
+        >{{ sendAsLabel }}</button>
         <textarea
           v-model="text"
           rows="1"
           :maxlength="MAX_TEXT"
-          :placeholder="fuse ? `Blows up after ${fuseLabel(fuse)}` : 'Say something'"
+          :placeholder="sendAsText || 'Say something'"
           aria-label="Message"
           @keydown="onKeydown"
         />
@@ -918,7 +1059,7 @@ onBeforeUnmount(() => {
   flex-direction: column;
   padding-top: 70px;
 
-  > .bar, > .chat-player, > .messages, > .composer, > .draw-tools, > .soundboard {
+  > .bar, > .chat-player, > .messages, > .composer, > .draw-tools, > .soundboard, > .deliveries, > .send-as {
     position: relative;
     z-index: 1;
   }
@@ -932,6 +1073,103 @@ onBeforeUnmount(() => {
   &.-drawing > .messages, &.-drawing > .chat-player {
     opacity: 0.35;
     transition: opacity 200ms $ease;
+  }
+
+  .deliveries {
+    height: 40px;
+    width: calc(100% - 30px);
+    max-width: 730px;
+    margin: 0 auto;
+
+    .snail {
+      position: absolute;
+      bottom: 0;
+      display: flex;
+      align-items: flex-end;
+      transition: left 1s linear;
+
+      .body {
+        display: inline-block;
+        font-size: 30px;
+        line-height: 1;
+        transform: scaleX(-1);
+      }
+
+      .letter {
+        position: absolute;
+        left: 4px;
+        top: -12px;
+        font-size: 16px;
+        transform: rotate(-12deg);
+      }
+
+      .from {
+        width: 18px;
+        height: 18px;
+        margin-left: -4px;
+        border-radius: 50%;
+        overflow: hidden;
+        background: linear-gradient(135deg, #8a7ad8, #4a3f8a);
+
+        img {
+          width: 100%;
+          height: 100%;
+          object-fit: cover;
+        }
+      }
+    }
+
+    .visually-hidden {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip: rect(0 0 0 0);
+    }
+  }
+
+  .send-as {
+    z-index: 4;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    width: calc(100% - 30px);
+    max-width: 730px;
+    margin: 0 auto;
+    padding: 8px;
+    border-radius: 20px;
+    background: rgba(8, 10, 32, 0.6);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
+
+    .row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    button {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      height: 36px;
+      padding: 0 12px;
+      border: 0;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 700;
+      color: white;
+      background: rgba(255, 255, 255, 0.1);
+      cursor: pointer;
+
+      &.-on {
+        color: #4a2600;
+        background: linear-gradient(180deg, #ffe08a, #ffb23e);
+      }
+    }
+
+    .emoji {
+      font-size: 18px;
+    }
   }
 
   .soundboard {
@@ -1545,10 +1783,6 @@ onBeforeUnmount(() => {
       font-size: 20px;
       color: white;
       background: rgba(8, 10, 32, 0.45);
-
-      span {
-        font-size: 13px;
-      }
 
       &.-armed {
         background: #e2462c;

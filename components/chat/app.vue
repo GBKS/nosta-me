@@ -107,7 +107,7 @@ onBeforeUnmount(() => window.removeEventListener('hashchange', readHash))
     box-shadow: 0 0 0 1.5px rgba(42, 26, 16, 0.6);
   }
 
-  .fx-particle {
+  .fx-particle, .fx-carrier {
     line-height: 1;
   }
 

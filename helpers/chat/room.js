@@ -38,6 +38,10 @@ export const REACTIONS = ['🔥', '😂', '❤️', '🤯', '👏', '🎉']
 export const MAX_SIZE = 3
 export const FUSES = [30, 300, 3600]
 
+// Who can carry a message, and how long the snail takes (seconds).
+export const ANIMALS = ['pigeon', 'snail', 'dino']
+export const SNAIL_DELAY = 60
+
 export const MAX_TEXT = 2000
 export const MAX_NAME = 60
 
@@ -82,10 +86,14 @@ export function roomLink(room, origin) {
 }
 
 // A message. With a fuse it's TNT: it blows up that many seconds later,
-// and relays that know NIP-40 drop it then too.
-export function messageTemplate(room, text, now = Math.floor(Date.now() / 1000), { fuse = 0 } = {}) {
+// and relays that know NIP-40 drop it then too. `by` has an animal carry
+// it in; a snail takes SNAIL_DELAY to get there (and a fuse only starts
+// burning once it has).
+export function messageTemplate(room, text, now = Math.floor(Date.now() / 1000), { fuse = 0, by = null } = {}) {
   const tags = [['room', room.pubkey]]
-  if(FUSES.includes(fuse)) tags.push(['expiration', String(now + fuse)])
+  const animal = ANIMALS.includes(by) ? by : null
+  if(animal) tags.push(['by', animal])
+  if(FUSES.includes(fuse)) tags.push(['expiration', String(now + fuse + (animal == 'snail' ? SNAIL_DELAY : 0))])
   return {
     kind: INNER.MESSAGE,
     created_at: now,
