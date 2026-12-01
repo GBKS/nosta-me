@@ -1,5 +1,5 @@
 <script setup>
-import { ref, shallowRef, reactive, computed, nextTick, onMounted, onBeforeUnmount } from 'vue'
+import { ref, shallowRef, reactive, computed, nextTick, inject, onMounted, onBeforeUnmount } from 'vue'
 import { useSessionStore } from '@/stores/session'
 import { decodeRoomKey, openRoom, roomLink, messageTemplate, wrap, nameOf, MAX_TEXT } from '@/helpers/chat/room.js'
 import { createConversation, addInner, removeMessage, blocksOf } from '@/helpers/chat/conversation.js'
@@ -9,6 +9,7 @@ import { problemText, shortKey } from '@/helpers/chat/text.js'
 import { sign } from '@/helpers/gm/publisher.js'
 import * as sounds from '@/helpers/gm/sounds.js'
 import analytics from '@/helpers/analytics.js'
+import { vSquash, pop, launch, wobble, centerOf } from '@/helpers/chat/motion.js'
 
 /*
 
@@ -42,6 +43,21 @@ const muted = ref(false)
 const scroller = ref(null)
 const profiles = reactive({})
 const fresh = shallowRef(new Set()) // ids of messages that arrived while you were here
+
+const fx = inject('chatFx', null)
+const sendButton = ref(null)
+const quickButton = ref(null)
+const inviteButton = ref(null)
+
+// A message that arrives while you're here springs in: yours flies up out
+// of the composer, everyone else's pops up from their avatar.
+const vArrive = {
+  mounted(element, { value }) {
+    if(!value) return
+    if(value == 'mine') launch(element)
+    else pop(element, { origin: '0 100%' })
+  }
+}
 
 let connection = null
 let toastTimer = null
@@ -133,6 +149,13 @@ async function send(value) {
   if(!content || busy.value) return
 
   busy.value = true
+  const fromQuick = value != text.value
+  const button = fromQuick ? quickButton.value : sendButton.value
+  if(button && fx) {
+    const { x, y } = centerOf(button)
+    fx.lines({ x, y, angle: -Math.PI / 2 - 0.5, count: 4, length: 26 })
+  }
+  if(fromQuick && button) wobble(button)
   let inner
   try {
     inner = await sign(messageTemplate(room, content))
@@ -178,6 +201,10 @@ async function copyLink() {
   try {
     await navigator.clipboard.writeText(link)
     copied.value = true
+    if(fx && inviteButton.value) {
+      const { x, y } = centerOf(inviteButton.value)
+      fx.lettering({ x, y: y + 6, text: 'copied!', size: 26, tilt: 8, color: '#ffe08a' })
+    }
     setTimeout(() => { copied.value = false }, 2500)
   } catch(error) {
     window.prompt('Copy this link and send it to your friends:', link)
@@ -218,10 +245,11 @@ onBeforeUnmount(() => {
 <template>
   <div class="chat-room">
     <div class="bar">
-      <button class="back" aria-label="All rooms" title="All rooms" @click="emit('leave')">‹</button>
+      <button v-squash class="back" aria-label="All rooms" title="All rooms" @click="emit('leave')">‹</button>
       <h1>{{ roomName || (loaded ? 'Unnamed room' : '…') }}</h1>
-      <button class="invite" @click="copyLink">{{ copied ? 'Link copied' : 'Invite' }}</button>
+      <button ref="inviteButton" v-squash class="invite" @click="copyLink">{{ copied ? 'Link copied' : 'Invite' }}</button>
       <button
+        v-squash
         class="mute"
         :aria-label="muted ? 'Turn sound on' : 'Turn sound off'"
         :title="muted ? 'Sound off' : 'Sound on'"
@@ -254,8 +282,9 @@ onBeforeUnmount(() => {
               <div
                 v-for="message in block.messages"
                 :key="message.id"
+                v-arrive="fresh.has(message.id) ? (message.pubkey == viewer ? 'mine' : 'theirs') : null"
                 class="bubble"
-                :class="{ '-fresh': fresh.has(message.id), '-pending': message.pending }"
+                :class="{ '-pending': message.pending }"
               >{{ message.text }}</div>
             </div>
           </div>
@@ -265,7 +294,7 @@ onBeforeUnmount(() => {
 
     <div class="composer">
       <template v-if="viewer">
-        <button class="quick" :disabled="busy" :title="night ? 'Say gn' : 'Say gm'" @click="send(night ? 'gn 🌙' : 'gm ☀️')">{{ night ? '🌙' : '☀️' }}</button>
+        <button ref="quickButton" v-squash class="quick" :disabled="busy" :title="night ? 'Say gn' : 'Say gm'" @click="send(night ? 'gn 🌙' : 'gm ☀️')">{{ night ? '🌙' : '☀️' }}</button>
         <textarea
           v-model="text"
           rows="1"
@@ -274,9 +303,9 @@ onBeforeUnmount(() => {
           aria-label="Message"
           @keydown="onKeydown"
         />
-        <button class="send" :disabled="busy || !text.trim()" @click="send(text)">Send</button>
+        <button ref="sendButton" v-squash class="send" :disabled="busy || !text.trim()" @click="send(text)">Send</button>
       </template>
-      <NuxtLink v-else class="login" :to="loginLink" @click="logIn">Log in to join in</NuxtLink>
+      <NuxtLink v-else v-squash class="login" :to="loginLink" @click="logIn">Log in to join in</NuxtLink>
     </div>
 
     <Transition name="toast">
@@ -436,9 +465,6 @@ onBeforeUnmount(() => {
       box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
       transform-origin: 0 100%;
 
-      &.-fresh {
-        animation: bubble-in 420ms cubic-bezier(0.3, 1.6, 0.5, 1);
-      }
 
       &.-pending {
         opacity: 0.6;
@@ -503,7 +529,7 @@ onBeforeUnmount(() => {
       transition: transform 150ms $ease, opacity 150ms $ease;
 
       &:hover {
-        transform: scale(1.05);
+        filter: brightness(1.08);
       }
 
       &:disabled {
@@ -550,11 +576,6 @@ onBeforeUnmount(() => {
 
 .toast-enter-from, .toast-leave-to {
   opacity: 0;
-}
-
-@keyframes bubble-in {
-  from { transform: scale(0.4); opacity: 0; }
-  to { transform: scale(1); opacity: 1; }
 }
 
 </style>
