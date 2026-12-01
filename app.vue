@@ -67,7 +67,7 @@ function updateFromRoute() {
 
 function updateFromRoutePath() {
   const noThemePages = ['/', '/about']
-  const ownBackgroundPages = ['/gm']
+  const ownBackgroundPages = ['/gm', '/chat']
   ownBackground.value = ownBackgroundPages.indexOf(route.path) !== -1
   showTheme.value = noThemePages.indexOf(route.path) === -1 && !ownBackground.value
 }
