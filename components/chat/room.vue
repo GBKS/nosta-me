@@ -9,6 +9,7 @@ import { rememberRoom, setReturnRoom } from '@/helpers/chat/rooms.js'
 import { problemText, shortKey, peopleText } from '@/helpers/chat/text.js'
 import { newSession, passTemplate, signalEvent, createPresence, applySignal, stopTyping, hereNow, loadPass, savePass, HEARTBEAT } from '@/helpers/chat/presence.js'
 import { strokeEvent, readStroke, visibleStrokes, COLORS, WIDTHS } from '@/helpers/chat/scribble.js'
+import { SOUNDS, soundNamed, soundState, createLimiter, playSound } from '@/helpers/chat/soundboard.js'
 import { sign } from '@/helpers/gm/publisher.js'
 import * as sounds from '@/helpers/gm/sounds.js'
 import analytics from '@/helpers/analytics.js'
@@ -25,7 +26,9 @@ and dots bounce while someone types (see helpers/chat/presence.js).
 Tap a message to react; hold the emoji to charge it up into a super
 reaction. The 💣 next to the box arms TNT: the next message blows up after
 its fuse burns down. ✏️ turns the sky into a chalkboard everyone can
-scribble on (see ChatScribble).
+scribble on (see ChatScribble). 🎛️ opens the soundboard: silly sounds
+everyone in the room hears right then, sent along with the presence
+signals.
 
  */
 
@@ -73,6 +76,12 @@ const chalk = ref(1) // color
 const thickness = ref(1)
 const wipeArmed = ref(false)
 let wipeTimer = null
+
+// The soundboard
+const boardOpen = ref(false)
+const boardButton = ref(null)
+const soundLimiter = createLimiter()
+const myLimiter = createLimiter()
 
 // A message that arrives while you're here springs in: yours flies up out
 // of the composer, everyone else's pops up from their avatar.
@@ -158,6 +167,10 @@ function signal(state, force = false) {
 
 function onSignal(signal) {
   if(me && signal.session == me.session.pubkey) return
+  // Sounds are for right now; one that took a while to arrive is skipped
+  if(signal.state == 'sound' && signal.who && Math.abs(Date.now() / 1000 - signal.t) <= 5 && soundLimiter(signal.session)) {
+    hearSound(signal.sound, signal.who)
+  }
   if(!applySignal(presence, signal)) return
   if(signal.who) connection.loadProfiles([signal.who])
   presenceVersion.value++
@@ -503,6 +516,7 @@ async function toggleDrawing() {
   const ready = await getReady(true)
   if(!ready || !ready.pass) return showToast("Couldn't get ready to draw. Try again?")
   drawing.value = true
+  boardOpen.value = false
   picking.value = null
   analytics.track('chat-scribble', { what: 'draw' })
 }
@@ -537,6 +551,55 @@ function wipeBoard() {
     const rect = roomElement.value.getBoundingClientRect()
     fx.lettering({ x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, text: 'swoosh!', size: 48, tilt: -4, color: '#8ad8ff' })
   }
+}
+
+// Soundboard
+
+async function toggleBoard() {
+  if(boardOpen.value) {
+    boardOpen.value = false
+    return
+  }
+  if(!viewer.value) return showToast('Log in to use the soundboard.')
+  boardOpen.value = true
+  drawing.value = false
+  // Sounds go out with your pass; with an extension this asks once
+  const ready = await getReady(true)
+  if(!ready || !ready.pass) {
+    boardOpen.value = false
+    showToast("Couldn't get the soundboard ready. Try again?")
+  }
+}
+
+function playToRoom(name, event) {
+  if(!me || !me.pass || !myLimiter('me')) return
+  showSound(name, event && event.currentTarget)
+  signal(soundState(name))
+  analytics.track('chat-sound', { sound: name })
+}
+
+function hearSound(name, who) {
+  showSound(name, null)
+  const face = roomElement.value && roomElement.value.querySelector(`.here .face[data-who="${who}"]`)
+  if(face) wobble(face)
+}
+
+// Plays it here, with the word slapped on the screen
+function showSound(name, from) {
+  const sound = soundNamed(name)
+  if(!sound) return
+  playSound(name)
+  if(!fx || !roomElement.value) return
+  let x, y
+  if(from) {
+    ({ x, y } = centerOf(from))
+    y -= 40
+  } else {
+    const rect = roomElement.value.getBoundingClientRect()
+    x = rect.left + rect.width * (0.3 + Math.random() * 0.4)
+    y = rect.top + rect.height * (0.3 + Math.random() * 0.2)
+  }
+  fx.lettering({ x, y, text: sound.emoji + ' ' + sound.word, size: 38, tilt: Math.round((Math.random() - 0.5) * 16), color: '#ffe08a' })
 }
 
 function onKeydown(event) {
@@ -629,7 +692,7 @@ onBeforeUnmount(() => {
         <h1>{{ roomName || (loaded ? 'Unnamed room' : '…') }}</h1>
         <div v-if="hereText" class="here">
           <span class="faces">
-            <span v-for="pubkey in here.people.slice(0, 5)" :key="pubkey" v-face class="face" :title="profileOf(pubkey).name">
+            <span v-for="pubkey in here.people.slice(0, 5)" :key="pubkey" v-face class="face" :data-who="pubkey" :title="profileOf(pubkey).name">
               <img v-if="profileOf(pubkey).picture" :src="profileOf(pubkey).picture" alt="" referrerpolicy="no-referrer">
             </span>
           </span>
@@ -646,7 +709,20 @@ onBeforeUnmount(() => {
         aria-label="Scribble"
         @click="toggleDrawing"
       >✏️</button>
-      <button ref="inviteButton" v-squash class="invite" @click="copyLink">{{ copied ? 'Link copied' : 'Invite' }}</button>
+      <button
+        ref="boardButton"
+        v-squash
+        class="board"
+        :class="{ '-on': boardOpen }"
+        :aria-expanded="boardOpen"
+        title="Soundboard: sounds everyone here hears"
+        aria-label="Soundboard"
+        @click="toggleBoard"
+      >🎛️</button>
+      <button ref="inviteButton" v-squash class="invite" aria-label="Invite: copy the room's link" @click="copyLink">
+        <span class="icon" aria-hidden="true">{{ copied ? '✅' : '🔗' }}</span>
+        <span class="words">{{ copied ? 'Link copied' : 'Invite' }}</span>
+      </button>
       <button
         v-squash
         class="mute"
@@ -654,6 +730,19 @@ onBeforeUnmount(() => {
         :title="muted ? 'Sound off' : 'Sound on'"
         @click="toggleMute"
       >{{ muted ? '🔇' : '🔊' }}</button>
+    </div>
+
+    <div v-if="boardOpen" class="soundboard" role="group" aria-label="Soundboard">
+      <button
+        v-for="sound in SOUNDS"
+        :key="sound.name"
+        v-squash
+        :title="sound.label + ', for everyone here'"
+        @click="playToRoom(sound.name, $event)"
+      >
+        <span class="emoji">{{ sound.emoji }}</span>
+        <span class="label">{{ sound.label }}</span>
+      </button>
     </div>
 
     <ChatPlayer
@@ -829,7 +918,7 @@ onBeforeUnmount(() => {
   flex-direction: column;
   padding-top: 70px;
 
-  > .bar, > .chat-player, > .messages, > .composer, > .draw-tools {
+  > .bar, > .chat-player, > .messages, > .composer, > .draw-tools, > .soundboard {
     position: relative;
     z-index: 1;
   }
@@ -843,6 +932,51 @@ onBeforeUnmount(() => {
   &.-drawing > .messages, &.-drawing > .chat-player {
     opacity: 0.35;
     transition: opacity 200ms $ease;
+  }
+
+  .soundboard {
+    z-index: 4;
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 6px;
+    width: calc(100% - 30px);
+    max-width: 730px;
+    margin: 0 auto 8px auto;
+    padding: 8px;
+    border-radius: 20px;
+    background: rgba(8, 10, 32, 0.6);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
+
+    button {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 2px;
+      padding: 8px 4px;
+      border: 0;
+      border-radius: 14px;
+      color: white;
+      background: rgba(255, 255, 255, 0.1);
+      cursor: pointer;
+
+      &:hover {
+        background: rgba(255, 255, 255, 0.2);
+      }
+    }
+
+    .emoji {
+      font-size: 26px;
+      line-height: 1.1;
+    }
+
+    .label {
+      font-size: 11px;
+      font-weight: 700;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 100%;
+    }
   }
 
   .draw-tools {
@@ -994,7 +1128,7 @@ onBeforeUnmount(() => {
       }
     }
 
-    .draw {
+    .draw, .board {
       width: 38px;
       font-size: 16px;
 
@@ -1015,11 +1149,32 @@ onBeforeUnmount(() => {
 
     .invite {
       padding: 0 18px;
+
+      .icon {
+        display: none;
+      }
     }
 
+    // Room for the name on small screens: icons only, closer together
     @include media-query(small) {
+      gap: 6px;
+
       h1 {
         font-size: 22px;
+      }
+
+      .invite {
+        width: 38px;
+        padding: 0;
+        font-size: 16px;
+
+        .icon {
+          display: inline;
+        }
+
+        .words {
+          display: none;
+        }
       }
     }
   }
