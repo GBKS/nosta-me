@@ -2,6 +2,7 @@ import { SimplePool } from 'nostr-tools/pool'
 import { verifyEvent } from 'nostr-tools/pure'
 import { ROOM_KIND, ROOM_RELAYS, unwrap } from '@/helpers/chat/room.js'
 import { SIGNAL_KIND, readSignal } from '@/helpers/chat/presence.js'
+import { SCRIBBLE_KIND, readStroke } from '@/helpers/chat/scribble.js'
 import { PROFILE_RELAYS, chunk } from '@/helpers/gm/loader.js'
 
 /*
@@ -14,7 +15,7 @@ it.
 
 const HISTORY = 500
 
-export function connectRoom(room, { onInner, onLoaded, onProfile, onSignal }) {
+export function connectRoom(room, { onInner, onLoaded, onProfile, onSignal, onStroke }) {
   const pool = new SimplePool({ enablePing: true })
   const open = new Set()
   let closed = false
@@ -47,6 +48,17 @@ export function connectRoom(room, { onInner, onLoaded, onProfile, onSignal }) {
         if(closed) return
         const signal = readSignal(room, event)
         if(signal) onSignal(signal)
+      }
+    }))
+  }
+
+  // The chalkboard, kept apart so doodles don't push messages out
+  if(onStroke) {
+    open.add(pool.subscribeMany(ROOM_RELAYS, { kinds: [SCRIBBLE_KIND], authors: [room.pubkey], limit: 300 }, {
+      onevent: event => {
+        if(closed) return
+        const stroke = readStroke(room, event)
+        if(stroke) onStroke(stroke)
       }
     }))
   }
