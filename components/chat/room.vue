@@ -3,6 +3,7 @@ import { ref, shallowRef, reactive, computed, nextTick, inject, onMounted, onBef
 import { useSessionStore } from '@/stores/session'
 import { decodeRoomKey, openRoom, roomLink, messageTemplate, wrap, nameOf, MAX_TEXT } from '@/helpers/chat/room.js'
 import { createConversation, addInner, removeMessage, blocksOf } from '@/helpers/chat/conversation.js'
+import { playTemplate, tracksOf, latestPlay, onAir } from '@/helpers/chat/playlist.js'
 import { connectRoom } from '@/helpers/chat/connection.js'
 import { rememberRoom, setReturnRoom } from '@/helpers/chat/rooms.js'
 import { problemText, shortKey } from '@/helpers/chat/text.js'
@@ -15,7 +16,8 @@ import { vSquash, pop, launch, wobble, centerOf } from '@/helpers/chat/motion.js
 
 A chat room: the history, new messages as they arrive, and a box to write
 in. What you send shows up right away and is taken back if no relay takes
-it. gm and gn become sunrises (see ChatRise).
+it. gm and gn become sunrises (see ChatRise). YouTube links go on the
+room's playlist (see ChatPlayer).
 
  */
 
@@ -65,6 +67,16 @@ let toastTimer = null
 const blocks = computed(() => {
   version.value
   return blocksOf(conversation.messages)
+})
+
+const tracks = computed(() => {
+  version.value
+  return tracksOf(conversation.messages)
+})
+
+const latest = computed(() => {
+  version.value
+  return latestPlay(conversation.plays)
 })
 
 const roomName = computed(() => {
@@ -126,6 +138,8 @@ function onInner(inner, live) {
 
   if(result == 'about') {
     rememberRoom(props.code, nameOf(inner))
+  } else if(result == 'play') {
+    connection.loadProfiles([inner.pubkey])
   } else {
     connection.loadProfiles([inner.pubkey])
     if(live) {
@@ -172,7 +186,7 @@ async function send(value) {
   markFresh(message.id)
   version.value++
   scrollToBottom()
-  analytics.track('chat-send', { type: message.greeting || 'text' })
+  analytics.track('chat-send', { type: message.greeting || (message.video ? 'video' : 'text') })
 
   const accepted = await connection.publish(wrap(room, inner))
   if(accepted == 0) {
@@ -181,8 +195,37 @@ async function send(value) {
     showToast(problemText('no-relay'))
   } else {
     message.pending = false
+    // A video shared while the TV is off starts playing
+    if(message.video && !onAir(latestPlay(conversation.plays))) control({ id: message.id, video: message.video }, 'add')
   }
   version.value++
+}
+
+// Tells the room what to play: a track, or null to stop.
+async function control(track, how) {
+  if(busy.value || !viewer.value) return
+  busy.value = true
+  let inner
+  try {
+    inner = await sign(playTemplate(room, track ? { track: track.id, video: track.video } : {}))
+  } catch(error) {
+    busy.value = false
+    showToast(problemText(error.message))
+    return
+  }
+  busy.value = false
+
+  if(addInner(conversation, inner) != 'play') return
+  version.value++
+  analytics.track('chat-play', { how, what: track ? 'video' : 'stop' })
+
+  const accepted = await connection.publish(wrap(room, inner))
+  if(accepted == 0) {
+    conversation.plays = conversation.plays.filter(play => play.id != inner.id)
+    conversation.ids.delete(inner.id)
+    version.value++
+    showToast(problemText('no-relay'))
+  }
 }
 
 function onKeydown(event) {
@@ -257,10 +300,20 @@ onBeforeUnmount(() => {
       >{{ muted ? '🔇' : '🔊' }}</button>
     </div>
 
+    <ChatPlayer
+      v-if="tracks.length || latest"
+      :tracks="tracks"
+      :play="latest"
+      :viewer="viewer"
+      :profileOf="profileOf"
+      :busy="busy"
+      @control="control"
+    />
+
     <div ref="scroller" class="messages">
       <div class="inner">
         <p v-if="!loaded" class="quiet">Opening the room…</p>
-        <p v-else-if="!blocks.length" class="quiet">Nobody has said anything yet. Say gm, or send the link to a friend with Invite.</p>
+        <p v-else-if="!blocks.length" class="quiet">Nobody has said anything yet. Say gm, share a YouTube link to start the room's playlist, or send the link to a friend with Invite.</p>
 
         <template v-for="(block, index) in blocks" :key="block.key">
           <ChatRise
@@ -279,13 +332,23 @@ onBeforeUnmount(() => {
             </NuxtLink>
             <div class="bubbles">
               <div class="who">{{ profileOf(block.pubkey).name }} · {{ timeOf(block.messages[0].t) }}</div>
-              <div
-                v-for="message in block.messages"
-                :key="message.id"
-                v-arrive="fresh.has(message.id) ? (message.pubkey == viewer ? 'mine' : 'theirs') : null"
-                class="bubble"
-                :class="{ '-pending': message.pending }"
-              >{{ message.text }}</div>
+              <template v-for="message in block.messages" :key="message.id">
+                <div
+                  v-arrive="fresh.has(message.id) ? (message.pubkey == viewer ? 'mine' : 'theirs') : null"
+                  class="bubble"
+                  :class="{ '-pending': message.pending }"
+                >{{ message.text }}</div>
+                <div v-if="message.video && !message.pending" class="on-playlist">
+                  📼 On the playlist
+                  <button
+                    v-if="viewer && !(latest && latest.track == message.id && onAir(latest))"
+                    v-squash
+                    :disabled="busy"
+                    title="Play this now, for everyone"
+                    @click="control({ id: message.id, video: message.video }, 'chat')"
+                  >▶ Play now</button>
+                </div>
+              </template>
             </div>
           </div>
         </template>
@@ -468,6 +531,33 @@ onBeforeUnmount(() => {
 
       &.-pending {
         opacity: 0.6;
+      }
+    }
+
+    .on-playlist {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin: 0 6px;
+      font-size: 12px;
+      font-weight: 700;
+      text-shadow: 0 1px 6px rgba(0, 0, 0, 0.4);
+
+      button {
+        height: 26px;
+        padding: 0 10px;
+        border: 0;
+        border-radius: 999px;
+        font-size: 12px;
+        font-weight: 800;
+        color: #4a2600;
+        background: linear-gradient(180deg, #ffe08a, #ffb23e);
+        cursor: pointer;
+
+        &:disabled {
+          opacity: 0.5;
+          cursor: default;
+        }
       }
     }
 
