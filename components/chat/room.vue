@@ -8,6 +8,7 @@ import { connectRoom } from '@/helpers/chat/connection.js'
 import { rememberRoom, setReturnRoom } from '@/helpers/chat/rooms.js'
 import { problemText, shortKey, peopleText } from '@/helpers/chat/text.js'
 import { newSession, passTemplate, signalEvent, createPresence, applySignal, stopTyping, hereNow, loadPass, savePass, HEARTBEAT } from '@/helpers/chat/presence.js'
+import { strokeEvent, readStroke, visibleStrokes, COLORS, WIDTHS } from '@/helpers/chat/scribble.js'
 import { sign } from '@/helpers/gm/publisher.js'
 import * as sounds from '@/helpers/gm/sounds.js'
 import analytics from '@/helpers/analytics.js'
@@ -23,7 +24,8 @@ and dots bounce while someone types (see helpers/chat/presence.js).
 
 Tap a message to react; hold the emoji to charge it up into a super
 reaction. The 💣 next to the box arms TNT: the next message blows up after
-its fuse burns down.
+its fuse burns down. ✏️ turns the sky into a chalkboard everyone can
+scribble on (see ChatScribble).
 
  */
 
@@ -62,6 +64,15 @@ const picking = ref(null) // the message whose reaction picker is open
 const charge = ref(null) // { emoji, size } while an emoji is held down
 const fuse = ref(0) // seconds of fuse for the next message, 0 for none
 let chargeTimer = null
+
+// The chalkboard
+const strokes = shallowRef([])
+const freshStrokes = new Set()
+const drawing = ref(false)
+const chalk = ref(1) // color
+const thickness = ref(1)
+const wipeArmed = ref(false)
+let wipeTimer = null
 
 // A message that arrives while you're here springs in: yours flies up out
 // of the composer, everyone else's pops up from their avatar.
@@ -173,6 +184,10 @@ const vFace = {
     pop(element, { from: 0, origin: '50% 50%' })
   }
 }
+
+// Washing away is slow, so a minute's precision is plenty
+const minute = computed(() => clock.value - clock.value % 60)
+const shownStrokes = computed(() => visibleStrokes(strokes.value, minute.value))
 
 const blocks = computed(() => {
   version.value
@@ -367,6 +382,7 @@ function startCharge(emoji) {
 
 function stopCharge() {
   clearInterval(chargeTimer)
+  clearTimeout(wipeTimer)
   const held = charge.value
   charge.value = null
   return held
@@ -469,6 +485,60 @@ function blowUp(now) {
   if(places.size) shake(roomElement.value, 14)
 }
 
+// Chalkboard
+
+function onStroke(stroke) {
+  if(strokes.value.some(known => known.id == stroke.id)) return
+  if(loaded.value) freshStrokes.add(stroke.id)
+  strokes.value = [...strokes.value, stroke]
+  if(stroke.who) connection.loadProfiles([stroke.who])
+}
+
+async function toggleDrawing() {
+  if(drawing.value) {
+    drawing.value = false
+    return
+  }
+  if(!viewer.value) return showToast('Log in to scribble.')
+  const ready = await getReady(true)
+  if(!ready || !ready.pass) return showToast("Couldn't get ready to draw. Try again?")
+  drawing.value = true
+  picking.value = null
+  analytics.track('chat-scribble', { what: 'draw' })
+}
+
+async function sendStroke(points, wipe = false) {
+  if(!me || !me.pass) return
+  const outer = strokeEvent(room, me, wipe ? { wipe: true } : { color: chalk.value, width: thickness.value, points })
+  const stroke = readStroke(room, outer)
+  if(!stroke) return
+  freshStrokes.add(stroke.id)
+  onStroke(stroke)
+
+  const accepted = await connection.publish(outer)
+  if(accepted == 0) {
+    strokes.value = strokes.value.filter(known => known.id != stroke.id)
+    showToast(wipe ? "Couldn't reach any relay to wipe the board." : "Couldn't reach any relay. That line didn't make it.")
+  }
+}
+
+// Wiping is for everyone, so it takes two taps
+function wipeBoard() {
+  if(!wipeArmed.value) {
+    wipeArmed.value = true
+    clearTimeout(wipeTimer)
+    wipeTimer = setTimeout(() => { wipeArmed.value = false }, 3000)
+    return
+  }
+  wipeArmed.value = false
+  sendStroke(null, true)
+  analytics.track('chat-scribble', { what: 'wipe' })
+  if(fx && roomElement.value) {
+    const rect = roomElement.value.getBoundingClientRect()
+    fx.lettering({ x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, text: 'swoosh!', size: 48, tilt: -4, color: '#8ad8ff' })
+  }
+}
+
 function onKeydown(event) {
   if(event.key == 'Enter' && !event.shiftKey && !event.isComposing) {
     event.preventDefault()
@@ -507,7 +577,7 @@ function timeOf(t) {
 onMounted(async () => {
   muted.value = sounds.isMuted()
   rememberRoom(props.code)
-  connection = connectRoom(room, { onInner, onLoaded, onProfile: storeProfile, onSignal })
+  connection = connectRoom(room, { onInner, onLoaded, onProfile: storeProfile, onSignal, onStroke })
   if(viewer.value) connection.loadProfiles([viewer.value])
 
   getReady(false).then(() => signal('here'))
@@ -542,7 +612,17 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="roomElement" class="chat-room">
+  <div ref="roomElement" class="chat-room" :class="{ '-drawing': drawing }">
+    <ChatScribble
+      :strokes="shownStrokes"
+      :fresh="freshStrokes"
+      :drawing="drawing"
+      :color="chalk"
+      :width="thickness"
+      :now="minute"
+      @stroke="sendStroke"
+    />
+
     <div class="bar">
       <button v-squash class="back" aria-label="All rooms" title="All rooms" @click="emit('leave')">‹</button>
       <div class="title">
@@ -557,6 +637,15 @@ onBeforeUnmount(() => {
           <span class="words">{{ hereText }}</span>
         </div>
       </div>
+      <button
+        v-squash
+        class="draw"
+        :class="{ '-on': drawing }"
+        :aria-pressed="drawing"
+        :title="drawing ? 'Done scribbling' : 'Scribble on the sky, for everyone'"
+        aria-label="Scribble"
+        @click="toggleDrawing"
+      >✏️</button>
       <button ref="inviteButton" v-squash class="invite" @click="copyLink">{{ copied ? 'Link copied' : 'Invite' }}</button>
       <button
         v-squash
@@ -664,7 +753,38 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <div class="composer">
+    <div v-if="drawing" class="draw-tools" role="toolbar" aria-label="Chalk">
+      <span class="group">
+        <button
+          v-for="(color, index) in COLORS"
+          :key="color"
+          v-squash
+          class="swatch"
+          :class="{ '-on': chalk == index }"
+          :style="{ '--swatch': color }"
+          :aria-label="'Chalk color ' + (index + 1)"
+          :aria-pressed="chalk == index"
+          @click="chalk = index"
+        />
+      </span>
+      <span class="group">
+        <button
+          v-for="(width, index) in WIDTHS"
+          :key="width"
+          v-squash
+          class="thickness"
+          :class="{ '-on': thickness == index }"
+          :style="{ '--dot': (6 + index * 6) + 'px' }"
+          :aria-label="['Thin', 'Medium', 'Thick'][index]"
+          :aria-pressed="thickness == index"
+          @click="thickness = index"
+        />
+        <button v-squash class="wipe" :class="{ '-armed': wipeArmed }" title="Wipe the board, for everyone" @click="wipeBoard">{{ wipeArmed ? 'Wipe all?' : '🧽' }}</button>
+        <button v-squash class="done" @click="drawing = false">Done</button>
+      </span>
+    </div>
+
+    <div v-else class="composer">
       <template v-if="viewer">
         <button ref="quickButton" v-squash class="quick" :disabled="busy" :title="night ? 'Say gn' : 'Say gm'" @click="send(night ? 'gn 🌙' : 'gm ☀️')">{{ night ? '🌙' : '☀️' }}</button>
         <button
@@ -708,6 +828,103 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   padding-top: 70px;
+
+  > .bar, > .chat-player, > .messages, > .composer, > .draw-tools {
+    position: relative;
+    z-index: 1;
+  }
+
+  // The bar stays usable over the chalkboard
+  &.-drawing > .bar {
+    z-index: 4;
+  }
+
+  // While drawing, the conversation steps back
+  &.-drawing > .messages, &.-drawing > .chat-player {
+    opacity: 0.35;
+    transition: opacity 200ms $ease;
+  }
+
+  .draw-tools {
+    z-index: 4;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 8px 18px;
+    width: 100%;
+    max-width: 760px;
+    margin: 0 auto;
+    padding: 10px 15px 18px 15px;
+
+    button {
+      flex-shrink: 0;
+      border: 0;
+      cursor: pointer;
+    }
+
+    .swatch, .thickness {
+      width: 36px;
+      height: 36px;
+      border-radius: 50%;
+      background: rgba(8, 10, 32, 0.55);
+      box-shadow: inset 0 0 0 2px transparent;
+
+      &.-on {
+        box-shadow: inset 0 0 0 3px white;
+      }
+    }
+
+    .swatch {
+      background: var(--swatch);
+      box-shadow: inset 0 0 0 3px rgba(8, 10, 32, 0.35);
+
+      &.-on {
+        box-shadow: inset 0 0 0 3px rgba(8, 10, 32, 0.35), 0 0 0 3px white;
+      }
+    }
+
+    .thickness {
+      position: relative;
+
+      &::after {
+        content: '';
+        position: absolute;
+        left: 50%;
+        top: 50%;
+        width: var(--dot);
+        height: var(--dot);
+        border-radius: 50%;
+        background: white;
+        transform: translate(-50%, -50%);
+      }
+    }
+
+    .group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .wipe, .done {
+      height: 40px;
+      padding: 0 16px;
+      border-radius: 999px;
+      font-size: 15px;
+      font-weight: 800;
+      color: white;
+      background: rgba(8, 10, 32, 0.55);
+
+      &.-armed {
+        background: #e2462c;
+      }
+    }
+
+    .done {
+      color: #4a2600;
+      background: linear-gradient(180deg, #ffe08a, #ffb23e);
+    }
+  }
 
   .bar {
     display: flex;
@@ -774,6 +991,15 @@ onBeforeUnmount(() => {
 
       &:hover {
         background: rgba(8, 10, 32, 0.7);
+      }
+    }
+
+    .draw {
+      width: 38px;
+      font-size: 16px;
+
+      &.-on {
+        background: #ffd45e;
       }
     }
 
@@ -1190,6 +1416,21 @@ onBeforeUnmount(() => {
       display: flex;
       align-items: center;
       margin: 0 auto;
+    }
+
+    // Room for the words on small screens
+    @include media-query(small) {
+      gap: 6px;
+
+      .quick, .tnt {
+        min-width: 42px;
+        width: auto;
+        padding: 0 8px;
+      }
+
+      .send {
+        padding: 0 16px;
+      }
     }
   }
 
