@@ -183,9 +183,26 @@ const makers = {
   kiss(a, out) {
     note(a, out, { frequency: 500, slideTo: 1500, duration: 0.12, volume: 0.25, attack: 0.005 })
     hiss(a, out, { start: 0.08, duration: 0.05, volume: 0.2, frequency: 3000 })
+  },
+
+  // Not on the board: the sounds of things being thrown (see throwing.js)
+  whoosh(a, out) {
+    hiss(a, out, { duration: 0.35, volume: 0.12, filter: 'bandpass', frequency: 900, q: 0.7 })
+  },
+
+  splat(a, out) {
+    note(a, out, { frequency: 160, slideTo: 50, duration: 0.18, volume: 0.45, attack: 0.003 })
+    hiss(a, out, { duration: 0.22, volume: 0.4, filter: 'lowpass', frequency: 1400 })
+  },
+
+  sparkle(a, out) {
+    for(const [i, frequency] of [1568, 2093, 2637, 3136].entries()) {
+      note(a, out, { frequency, start: i * 0.06, duration: 0.25, type: 'triangle', volume: 0.07 })
+    }
   }
 }
 
+// One of SOUNDS, or one of the throwing sounds
 export function playSound(name) {
   const a = audio()
   if(!a || !makers[name]) return

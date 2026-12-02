@@ -2,6 +2,7 @@ import { generateSecretKey, getPublicKey, finalizeEvent, verifyEvent } from 'nos
 import * as nip44 from 'nostr-tools/nip44'
 import { bytesToHex, hexToBytes } from 'nostr-tools/utils'
 import { soundIn } from '@/helpers/chat/soundboard.js'
+import { throwIn } from '@/helpers/chat/throwing.js'
 
 /*
 
@@ -17,7 +18,8 @@ every time with a browser extension. Instead you sign one pass per room:
 "this throwaway key speaks for me here, for a week". The throwaway key signs
 the signals, and the pass rides along with each one so everyone can check
 it. People who aren't logged in send signals without a pass and show up as
-guests. The soundboard rides along too: a signal can say 'sound:airhorn'.
+guests. The soundboard rides along too: a signal can say 'sound:airhorn',
+and so do throws: 'throw:tomato:<pubkey>' (see throwing.js).
 
  */
 
@@ -27,7 +29,7 @@ export const PASS_KIND = 8645 // inside: signed by you, names the throwaway key
 
 export const STATES = ['here', 'typing', 'gone']
 
-const knownState = state => STATES.includes(state) || !!soundIn(state)
+const knownState = state => STATES.includes(state) || !!soundIn(state) || !!throwIn(state)
 
 export const PASS_DAYS = 7
 export const HEARTBEAT = 30 // seconds between "here"s while the room is open
@@ -98,7 +100,9 @@ export function signalEvent(room, { session, pass = null, state = 'here' }, now 
 }
 
 // What a signal says: { who, guest, session, state, t }, or null if it's
-// not believable. For a sound, state is 'sound' and `sound` its name. `who` is the person for a signal with a pass.
+// not believable. For a sound, state is 'sound' and `sound` its name; for a
+// throw, state is 'throw' with `thing` and `target`. `who` is the person for
+// a signal with a pass.
 export function readSignal(room, outer, now = Math.floor(Date.now() / 1000)) {
   if(!outer || outer.kind != SIGNAL_KIND || outer.pubkey != room.pubkey) return null
 
@@ -119,15 +123,18 @@ export function readSignal(room, outer, now = Math.floor(Date.now() / 1000)) {
 
   if(pass) {
     if(passSession(room, pass, now) != ping.pubkey) return null
-    return withSound({ who: pass.pubkey, guest: false, session: ping.pubkey, state: ping.content, t: ping.created_at })
+    return withExtras({ who: pass.pubkey, guest: false, session: ping.pubkey, state: ping.content, t: ping.created_at })
   }
 
-  return withSound({ who: null, guest: true, session: ping.pubkey, state: ping.content, t: ping.created_at })
+  return withExtras({ who: null, guest: true, session: ping.pubkey, state: ping.content, t: ping.created_at })
 }
 
-function withSound(signal) {
+function withExtras(signal) {
   const sound = soundIn(signal.state)
-  return sound ? { ...signal, state: 'sound', sound } : signal
+  if(sound) return { ...signal, state: 'sound', sound }
+  const thrown = throwIn(signal.state)
+  if(thrown) return { ...signal, state: 'throw', ...thrown }
+  return signal
 }
 
 // Everyone heard from lately, by throwaway key.
