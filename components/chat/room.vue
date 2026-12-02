@@ -11,6 +11,7 @@ import { newSession, passTemplate, signalEvent, createPresence, applySignal, sto
 import { strokeEvent, readStroke, visibleStrokes, COLORS, WIDTHS } from '@/helpers/chat/scribble.js'
 import { SOUNDS, soundNamed, soundState, createLimiter, playSound } from '@/helpers/chat/soundboard.js'
 import { THINGS, thingNamed, throwState } from '@/helpers/chat/throwing.js'
+import { petOf, foodOf, stageOf, lastFed, moodOf, recentOf } from '@/helpers/chat/pet.js'
 import { sign } from '@/helpers/gm/publisher.js'
 import * as sounds from '@/helpers/gm/sounds.js'
 import analytics from '@/helpers/analytics.js'
@@ -34,6 +35,7 @@ also arms TNT); a snail takes a minute, crawling along the bottom. The
 same menu picks how your bubbles look, which sticks until you change it.
 Tap someone's face to throw a tomato (or a heart) at them, for everyone to
 see (see helpers/chat/throwing.js).
+The room's pet sits in the corner, eating what's said (see ChatPet).
 
  */
 
@@ -304,6 +306,27 @@ const coming = computed(() => delivery.value.coming)
 
 const tracks = computed(() => tracksOf(delivery.value.here))
 
+// The room's pet: same for everyone, fed by everything said
+const pet = petOf(room.pubkey)
+const petRef = ref(null)
+const food = computed(() => {
+  version.value
+  return foodOf(conversation)
+})
+const petStage = computed(() => stageOf(food.value))
+const petMood = computed(() => {
+  version.value
+  return moodOf({ last: lastFed(conversation), recent: recentOf(delivery.value.here, minute.value), night: props.night, now: minute.value })
+})
+
+function feedPet() {
+  if(petRef.value) petRef.value.feed()
+}
+
+function cheerPet() {
+  if(petRef.value) petRef.value.cheer()
+}
+
 const latest = computed(() => {
   version.value
   return latestPlay(conversation.plays)
@@ -370,7 +393,10 @@ function onInner(inner, live) {
     rememberRoom(props.code, nameOf(inner))
   } else if(result.reaction) {
     connection.loadProfiles([inner.pubkey])
-    if(live) nextTick(() => celebrate(result.reaction))
+    if(live) nextTick(() => {
+      celebrate(result.reaction)
+      cheerPet()
+    })
   } else if(result == 'play') {
     connection.loadProfiles([inner.pubkey])
   } else {
@@ -380,6 +406,7 @@ function onInner(inner, live) {
     if(live) {
       markFresh(result.id)
       if(!result.greeting) sounds.chime(1, 0.04)
+      nextTick(feedPet)
     }
   }
 
@@ -426,6 +453,7 @@ async function send(value) {
   markFresh(message.id)
   version.value++
   scrollToBottom()
+  nextTick(feedPet)
   analytics.track('chat-send', { type: message.greeting || (message.video ? 'video' : 'text'), tnt: message.expires ? 'yes' : 'no', by: message.by || 'none', look: message.look })
 
   const accepted = await connection.publish(wrap(room, inner))
@@ -519,7 +547,10 @@ async function react(message, emoji, size = 1) {
   const result = addInner(conversation, inner)
   if(!result || !result.reaction) return
   version.value++
-  nextTick(() => celebrate(result.reaction))
+  nextTick(() => {
+    celebrate(result.reaction)
+    cheerPet()
+  })
   analytics.track('chat-react', { size: String(size) })
 
   const accepted = await connection.publish(wrap(room, inner))
@@ -1151,6 +1182,10 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <div v-if="loaded && !drawing" class="pet-spot">
+      <ChatPet ref="petRef" :pet="pet" :stage="petStage" :mood="petMood" :food="food" :loaded="loaded" />
+    </div>
+
     <div v-if="sendAsOpen && viewer && !drawing" class="send-as">
       <div class="row" role="group" aria-label="Send by">
         <button
@@ -1306,6 +1341,30 @@ onBeforeUnmount(() => {
   > .bar, > .chat-player, > .messages, > .composer, > .draw-tools, > .soundboard, > .deliveries, > .send-as {
     position: relative;
     z-index: 1;
+  }
+
+  > .send-as {
+    z-index: 3;
+  }
+
+  // The pet sits beside the box you write in, or just above it on narrow
+  // screens, where the messages make room for it
+  > .pet-spot {
+    position: absolute;
+    z-index: 2;
+    right: 12px;
+    bottom: 84px;
+
+    @media (min-width: 1000px) {
+      right: calc(50% - 380px - 90px);
+      bottom: 14px;
+    }
+  }
+
+  @media (max-width: 999px) {
+    > .messages .inner {
+      padding-bottom: 72px;
+    }
   }
 
   // The bar stays usable over the chalkboard
