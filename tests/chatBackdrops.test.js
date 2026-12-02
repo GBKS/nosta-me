@@ -59,3 +59,13 @@ describe('backdrops', () => {
     expect(conversation.messages).toEqual([])
   })
 })
+
+describe('backdrop picks arriving twice', () => {
+  it('count once, and stay out of what was said', () => {
+    const conversation = createConversation()
+    const inner = pick('candy')
+    expect(addInner(conversation, inner, { now: NOW })).toBe('backdrop')
+    expect(addInner(conversation, { ...inner }, { now: NOW })).toBe(null)
+    expect(conversation.ids.size).toBe(0)
+  })
+})

@@ -158,6 +158,24 @@ export function burstPoints(spikes, outer, inner, jitter = () => 0.5) {
   return points.join(' ')
 }
 
+// The outline of a splat: a lumpy circle, smoothed through the middles.
+export function splatPath(radius, random = Math.random, lumps = 14) {
+  const points = []
+  for(let i = 0; i < lumps; i++) {
+    const angle = i / lumps * Math.PI * 2
+    const r = radius * (i % 2 ? 0.7 + random() * 0.2 : 0.95 + random() * 0.35)
+    points.push([Math.cos(angle) * r, Math.sin(angle) * r])
+  }
+  const middle = (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]
+  const start = middle(points[lumps - 1], points[0])
+  let d = `M${start[0].toFixed(1)} ${start[1].toFixed(1)}`
+  for(let i = 0; i < lumps; i++) {
+    const end = middle(points[i], points[(i + 1) % lumps])
+    d += ` Q${points[i][0].toFixed(1)} ${points[i][1].toFixed(1)} ${end[0].toFixed(1)} ${end[1].toFixed(1)}`
+  }
+  return d + 'Z'
+}
+
 // Effects drawn on a layer over the room: bursts, speed lines, lettering.
 export function createFx(root) {
   function add(className) {
@@ -242,7 +260,8 @@ export function createFx(root) {
     // Something (an emoji) flying from one point to another along a curve.
     // `fall` makes it drop like a stone instead; `vanish` fades it at the end.
     // `onArrive` runs when it gets there, right away with reduced motion.
-    fly({ from, to, emoji, size = 44, duration = 700, lift = 80, fall = false, vanish = false, onArrive }) {
+    // `spin` turns it that many degrees on the way, for things thrown.
+    fly({ from, to, emoji, size = 44, duration = 700, lift = 80, fall = false, vanish = false, spin = 0, onArrive }) {
       if(reducedMotion()) {
         if(onArrive) onArrive()
         return
@@ -251,7 +270,7 @@ export function createFx(root) {
       element.textContent = emoji
       element.style.fontSize = size + 'px'
       // Emoji animals look left; flip the ones going right
-      const flip = to.x > from.x ? -1 : 1
+      const flip = !spin && to.x > from.x ? -1 : 1
       const control = { x: (from.x + to.x) / 2, y: Math.min(from.y, to.y) - lift }
       const frames = []
       const steps = 16
@@ -266,7 +285,7 @@ export function createFx(root) {
           y = (1 - t) * (1 - t) * from.y + 2 * (1 - t) * t * control.y + t * t * to.y
         }
         // A little flap or wobble on the way
-        const tilt = fall ? 0 : Math.sin(t * Math.PI * 6) * 8
+        const tilt = spin ? spin * t : fall ? 0 : Math.sin(t * Math.PI * 6) * 8
         frames.push({
           transform: `translate(${(x - size / 2).toFixed(1)}px, ${(y - size / 2).toFixed(1)}px) scaleX(${flip}) rotate(${tilt.toFixed(1)}deg)`,
           opacity: vanish && t > 0.75 ? 1 - (t - 0.75) / 0.25 : 1
@@ -275,6 +294,47 @@ export function createFx(root) {
       const animation = element.animate(frames, { duration, easing: 'linear' })
       done(animation, element)
       if(onArrive) animation.addEventListener('finish', onArrive)
+    },
+
+    // A splat of something (a tomato, a pie) that hits, sticks for `stay`
+    // ms and slides off.
+    splat({ x, y, size = 80, color = '#e2462c', stay = 600 }) {
+      if(reducedMotion()) return
+      const element = add('fx-splat')
+      const half = size / 2
+      const svg = document.createElementNS(NS, 'svg')
+      svg.setAttribute('viewBox', `${-half} ${-half} ${size} ${size}`)
+      svg.setAttribute('width', size)
+      svg.setAttribute('height', size)
+      const blob = document.createElementNS(NS, 'path')
+      blob.setAttribute('d', splatPath(half * 0.62, Math.random))
+      blob.setAttribute('fill', color)
+      blob.setAttribute('stroke', 'rgba(42, 26, 16, 0.55)')
+      blob.setAttribute('stroke-width', String(Math.max(2, size / 60)))
+      svg.appendChild(blob)
+      // Drops flung around it
+      for(let i = 0; i < 7; i++) {
+        const angle = Math.random() * Math.PI * 2
+        const distance = half * (0.7 + Math.random() * 0.25)
+        const drop = document.createElementNS(NS, 'circle')
+        drop.setAttribute('cx', (Math.cos(angle) * distance).toFixed(1))
+        drop.setAttribute('cy', (Math.sin(angle) * distance).toFixed(1))
+        drop.setAttribute('r', (size * (0.02 + Math.random() * 0.035)).toFixed(1))
+        drop.setAttribute('fill', color)
+        svg.appendChild(drop)
+      }
+      element.appendChild(svg)
+
+      const at = `translate(${x - half}px, ${y - half}px)`
+      const turn = Math.round(Math.random() * 360)
+      const total = 160 + stay + 700
+      done(element.animate([
+        { transform: `${at} rotate(${turn}deg) scale(0.2, 0.2)`, opacity: 1 },
+        { transform: `${at} rotate(${turn}deg) scale(1.15, 0.9)`, opacity: 1, offset: 100 / total },
+        { transform: `${at} rotate(${turn}deg) scale(1, 1)`, opacity: 1, offset: 160 / total },
+        { transform: `${at} rotate(${turn}deg) scale(1, 1)`, opacity: 1, offset: (160 + stay) / total },
+        { transform: `translate(${x - half}px, ${y - half + size * 0.5}px) rotate(${turn}deg) scale(0.95, 1.2)`, opacity: 0 }
+      ], { duration: total, easing: 'ease-in' }), element)
     },
 
     // A sound effect word, slapped on with a spring and a tilt.

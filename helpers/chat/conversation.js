@@ -60,7 +60,8 @@ export function addInner(conversation, inner, { pending = false, now = Math.floo
   if(inner.kind == INNER.BACKDROP) {
     const backdrop = readBackdrop(inner)
     if(!backdrop) return null
-    conversation.ids.add(inner.id)
+    // Not kept in `ids`: only the latest pick matters, and the same pick
+    // again is never newer than itself
     if(newerBackdrop(conversation.backdrop, backdrop) != backdrop) return null
     conversation.backdrop = backdrop
     return 'backdrop'

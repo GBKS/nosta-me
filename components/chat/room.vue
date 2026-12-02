@@ -11,10 +11,11 @@ import { newSession, passTemplate, signalEvent, createPresence, applySignal, sto
 import { strokeEvent, readStroke, visibleStrokes, COLORS, WIDTHS } from '@/helpers/chat/scribble.js'
 import { SOUNDS, soundNamed, soundState, createLimiter, playSound } from '@/helpers/chat/soundboard.js'
 import { BACKDROPS, backdropNamed, backdropTemplate } from '@/helpers/chat/backdrops.js'
+import { THINGS, thingNamed, throwState } from '@/helpers/chat/throwing.js'
 import { sign } from '@/helpers/gm/publisher.js'
 import * as sounds from '@/helpers/gm/sounds.js'
 import analytics from '@/helpers/analytics.js'
-import { vSquash, pop, launch, wobble, shake, centerOf } from '@/helpers/chat/motion.js'
+import { vSquash, pop, launch, wobble, shake, centerOf, reducedMotion } from '@/helpers/chat/motion.js'
 
 /*
 
@@ -34,6 +35,8 @@ also arms TNT); a snail takes a minute, crawling along the bottom. The
 same menu picks how your bubbles look, which sticks until you change it.
 Tap the room's name to change what's behind the messages, for everyone (see
 ChatBackdrop).
+Tap someone's face to throw a tomato (or a heart) at them, for everyone to
+see (see helpers/chat/throwing.js).
 
  */
 
@@ -106,6 +109,10 @@ const myLimiter = createLimiter()
 
 // What's behind the messages
 const backdropsOpen = ref(false)
+// Throwing things
+const aiming = ref(null) // the person you're about to throw at
+const throwLimiter = createLimiter()
+const myThrowLimiter = createLimiter(600)
 
 // A message that arrives while you're here springs in: yours flies up out
 // of the composer, everyone else's pops up from their avatar.
@@ -253,6 +260,10 @@ function onSignal(signal) {
   // Sounds are for right now; one that took a while to arrive is skipped
   if(signal.state == 'sound' && signal.who && Math.abs(Date.now() / 1000 - signal.t) <= 5 && soundLimiter(signal.session)) {
     hearSound(signal.sound, signal.who)
+  }
+  if(signal.state == 'throw' && signal.who && Math.abs(Date.now() / 1000 - signal.t) <= 5 && throwLimiter(signal.session)) {
+    connection.loadProfiles([signal.who, signal.target])
+    showThrow(signal.thing, signal.who, signal.target, null)
   }
   if(!applySignal(presence, signal)) return
   if(signal.who) connection.loadProfiles([signal.who])
@@ -645,6 +656,7 @@ async function toggleDrawing() {
   drawing.value = true
   boardOpen.value = false
   backdropsOpen.value = false
+  aiming.value = null
   picking.value = null
   analytics.track('chat-scribble', { what: 'draw' })
 }
@@ -692,6 +704,7 @@ async function toggleBoard() {
   boardOpen.value = true
   drawing.value = false
   backdropsOpen.value = false
+  aiming.value = null
   // Sounds go out with your pass; with an extension this asks once
   const ready = await getReady(true)
   if(!ready || !ready.pass) {
@@ -738,6 +751,7 @@ function toggleBackdrops() {
   if(backdropsOpen.value) {
     boardOpen.value = false
     drawing.value = false
+    aiming.value = null
   }
 }
 
@@ -767,10 +781,108 @@ async function pickBackdrop(name) {
   const accepted = await connection.publish(wrap(room, inner))
   if(accepted == 0) {
     if(conversation.backdrop && conversation.backdrop.id == inner.id) conversation.backdrop = before
-    conversation.ids.delete(inner.id)
     version.value++
     showToast(problemText('no-relay'))
   }
+}
+
+// Throwing things
+
+async function aimAt(pubkey) {
+  if(aiming.value == pubkey) {
+    aiming.value = null
+    return
+  }
+  if(!viewer.value) return showToast('Log in to throw things.')
+  aiming.value = pubkey
+  boardOpen.value = false
+  backdropsOpen.value = false
+  drawing.value = false
+  picking.value = null
+  // Throws go out with your pass, like sounds
+  const ready = await getReady(true)
+  if(!ready || !ready.pass) {
+    aiming.value = null
+    showToast("Couldn't get ready to throw. Try again?")
+  }
+}
+
+// Whoever you're aiming at has left: nothing to throw at
+watch(here, value => {
+  if(aiming.value && !value.people.includes(aiming.value)) aiming.value = null
+})
+
+function throwAt(name, event) {
+  const target = aiming.value
+  if(!target || !me || !me.pass || !myThrowLimiter('me')) return
+  const from = event && event.currentTarget ? centerOf(event.currentTarget) : null
+  showThrow(name, viewer.value, target, from)
+  signal(throwState(name, target))
+  analytics.track('chat-throw', { thing: name })
+}
+
+// Someone's face in the row of who's here, or the row if theirs isn't shown
+function faceOf(who) {
+  if(!roomElement.value) return null
+  return roomElement.value.querySelector(`.here .face[data-who="${who}"]`) || roomElement.value.querySelector('.here .faces')
+}
+
+// Something flies from the thrower to the target and lands. Thrown at you,
+// it lands on your screen; at someone else, on their face.
+function showThrow(name, who, target, from) {
+  const thing = thingNamed(name)
+  if(!thing) return
+  const atMe = target == viewer.value
+  const face = atMe ? null : faceOf(target)
+  if(!atMe && !face) return
+
+  const width = window.innerWidth
+  const height = window.innerHeight
+  let start = from
+  if(!start) {
+    const throwerFace = who != viewer.value && roomElement.value && roomElement.value.querySelector(`.here .face[data-who="${who}"]`)
+    start = throwerFace ? centerOf(throwerFace) : { x: Math.random() < 0.5 ? -40 : width + 40, y: height * (0.5 + Math.random() * 0.3) }
+  }
+  const end = atMe
+    ? { x: width * (0.3 + Math.random() * 0.4), y: height * (0.3 + Math.random() * 0.3) }
+    : centerOf(face)
+
+  const land = () => {
+    playSound(thing.splat ? 'splat' : 'sparkle')
+    if(atMe) return hitMe(thing, who, end)
+    if(fx) {
+      if(thing.splat) fx.splat({ ...end, size: 54, color: thing.splat, stay: 500 })
+      else fx.particles({ ...end, items: thing.bits, count: 6, size: 18, speed: 260 })
+    }
+    if(face) wobble(face)
+  }
+
+  if(!fx) return land()
+  playSound('whoosh')
+  fx.fly({
+    from: start,
+    to: end,
+    emoji: thing.emoji,
+    size: atMe ? 64 : 34,
+    duration: atMe ? 650 : 560,
+    lift: atMe ? 160 : 110,
+    spin: (end.x > start.x ? 1 : -1) * 540,
+    onArrive: land
+  })
+}
+
+function hitMe(thing, who, { x, y }) {
+  const name = profileOf(who).name
+  if(!fx || reducedMotion()) return showToast(`${name} threw ${thing.label.toLowerCase() == 'confetti' ? 'confetti' : 'a ' + thing.label.toLowerCase()} at you ${thing.emoji}`)
+  if(thing.splat) {
+    fx.splat({ x, y, size: Math.min(window.innerWidth, 520) * 0.75, color: thing.splat, stay: 1800 })
+    shake(roomElement.value, 12)
+  } else {
+    fx.particles({ x, y, items: thing.bits, count: 22, size: 40, speed: 600, spread: Math.PI * 2 })
+    fx.burst({ x, y, size: 150, color: '#ff9ad5' })
+  }
+  fx.lettering({ x, y: y - 40, text: thing.word, size: 52, tilt: -8, color: thing.splat ? '#ffe08a' : '#ff9ad5' })
+  fx.lettering({ x, y: y + 50, text: 'from ' + name, size: 24, tilt: 4, color: 'white', rise: 10 })
 }
 
 function onKeydown(event) {
@@ -881,9 +993,21 @@ onBeforeUnmount(() => {
         </h1>
         <div v-if="hereText" class="here">
           <span class="faces">
-            <span v-for="pubkey in here.people.slice(0, 5)" :key="pubkey" v-face class="face" :data-who="pubkey" :title="profileOf(pubkey).name">
+            <button
+              v-for="pubkey in here.people.slice(0, 5)"
+              :key="pubkey"
+              v-face
+              class="face"
+              :class="{ '-aimed': aiming == pubkey }"
+              :data-who="pubkey"
+              :disabled="!viewer"
+              :aria-pressed="aiming == pubkey"
+              :aria-label="'Throw something at ' + profileOf(pubkey).name"
+              :title="viewer ? 'Throw something at ' + profileOf(pubkey).name : profileOf(pubkey).name"
+              @click="aimAt(pubkey)"
+            >
               <img v-if="profileOf(pubkey).picture" :src="profileOf(pubkey).picture" alt="" referrerpolicy="no-referrer">
-            </span>
+            </button>
           </span>
           <span class="dot" aria-hidden="true" />
           <span class="words">{{ hereText }}</span>
@@ -954,6 +1078,24 @@ onBeforeUnmount(() => {
         <span class="emoji">{{ sound.emoji }}</span>
         <span class="label">{{ sound.label }}</span>
       </button>
+    </div>
+
+    <div v-if="aiming" class="throw-menu" role="group" :aria-label="'Throw at ' + profileOf(aiming).name">
+      <span class="at">
+        <span class="face"><img v-if="profileOf(aiming).picture" :src="profileOf(aiming).picture" alt="" referrerpolicy="no-referrer"></span>
+        <span class="words">Throw at {{ profileOf(aiming).name }}</span>
+      </span>
+      <span class="things">
+        <button
+          v-for="thing in THINGS"
+          :key="thing.name"
+          v-squash
+          :title="'Throw ' + (thing.name == 'confetti' ? 'confetti' : 'a ' + thing.label.toLowerCase()) + ' at ' + profileOf(aiming).name"
+          :aria-label="thing.label"
+          @click="throwAt(thing.name, $event)"
+        >{{ thing.emoji }}</button>
+      </span>
+      <button v-squash class="close" aria-label="Done throwing" @click="aiming = null">✕</button>
     </div>
 
     <ChatPlayer
@@ -1523,6 +1665,94 @@ onBeforeUnmount(() => {
     }
   }
 
+  .throw-menu {
+    position: relative;
+    z-index: 4;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: calc(100% - 30px);
+    max-width: 730px;
+    margin: 0 auto 8px auto;
+    padding: 6px 6px 6px 10px;
+    border-radius: 20px;
+    background: rgba(8, 10, 32, 0.6);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
+
+    .at {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      flex-shrink: 1;
+      font-size: 13px;
+      font-weight: 700;
+
+      .face {
+        flex-shrink: 0;
+        width: 24px;
+        height: 24px;
+        border-radius: 50%;
+        overflow: hidden;
+        background: linear-gradient(135deg, #8a7ad8, #4a3f8a);
+
+        img {
+          width: 100%;
+          height: 100%;
+          object-fit: cover;
+        }
+      }
+
+      .words {
+        overflow: hidden;
+        white-space: nowrap;
+        text-overflow: ellipsis;
+      }
+    }
+
+    .things {
+      display: flex;
+      gap: 4px;
+      margin-left: auto;
+    }
+
+    button {
+      width: 42px;
+      height: 42px;
+      border: 0;
+      border-radius: 14px;
+      font-size: 24px;
+      line-height: 1;
+      color: white;
+      background: rgba(255, 255, 255, 0.1);
+      cursor: pointer;
+
+      &:hover {
+        background: rgba(255, 255, 255, 0.2);
+      }
+    }
+
+    .close {
+      width: 32px;
+      height: 32px;
+      flex-shrink: 0;
+      font-size: 14px;
+      border-radius: 50%;
+    }
+
+    @media (max-width: 480px) {
+      .at .words {
+        display: none;
+      }
+
+      button {
+        width: 38px;
+        height: 38px;
+        font-size: 21px;
+      }
+    }
+  }
+
   .draw-tools {
     z-index: 4;
     display: flex;
@@ -1797,6 +2027,40 @@ onBeforeUnmount(() => {
         width: 100%;
         height: 100%;
         object-fit: cover;
+      }
+    }
+
+    // In the row of who's here, a face is something to throw at
+    button.face {
+      position: relative;
+      padding: 0;
+      border: 0;
+      overflow: visible;
+      cursor: pointer;
+      transition: transform 200ms cubic-bezier(0.3, 1.6, 0.5, 1);
+
+      img {
+        border-radius: 50%;
+      }
+
+      // A bigger target than it looks
+      &::after {
+        content: '';
+        position: absolute;
+        inset: -6px -2px;
+      }
+
+      &:disabled {
+        cursor: default;
+      }
+
+      &:not(:disabled):hover, &.-aimed {
+        z-index: 1;
+        transform: scale(1.25);
+      }
+
+      &.-aimed {
+        box-shadow: 0 0 0 2px #ffe08a, 0 0 10px #ffe08a;
       }
     }
   }

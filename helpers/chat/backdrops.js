@@ -54,5 +54,5 @@ export function newerBackdrop(a, b) {
   if(!a) return b
   if(!b) return a
   if(a.t != b.t) return a.t > b.t ? a : b
-  return a.id < b.id ? a : b
+  return a.id <= b.id ? a : b
 }
