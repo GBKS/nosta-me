@@ -95,7 +95,7 @@ onBeforeUnmount(() => window.removeEventListener('hashchange', readHash))
     will-change: transform, opacity;
   }
 
-  .fx-burst svg {
+  .fx-burst svg, .fx-splat svg {
     display: block;
     overflow: visible;
   }
