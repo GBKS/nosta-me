@@ -10,6 +10,7 @@ import { problemText, shortKey, peopleText } from '@/helpers/chat/text.js'
 import { newSession, passTemplate, signalEvent, createPresence, applySignal, stopTyping, hereNow, loadPass, savePass, HEARTBEAT } from '@/helpers/chat/presence.js'
 import { strokeEvent, readStroke, visibleStrokes, COLORS, WIDTHS } from '@/helpers/chat/scribble.js'
 import { SOUNDS, soundNamed, soundState, createLimiter, playSound } from '@/helpers/chat/soundboard.js'
+import { BACKDROPS, backdropNamed, backdropTemplate } from '@/helpers/chat/backdrops.js'
 import { THINGS, thingNamed, throwState } from '@/helpers/chat/throwing.js'
 import { petOf, foodOf, stageOf, lastFed, moodOf, recentOf } from '@/helpers/chat/pet.js'
 import { sign } from '@/helpers/gm/publisher.js'
@@ -33,6 +34,8 @@ everyone in the room hears right then, sent along with the presence
 signals. Messages can be sent by pigeon, snail or dino (the ✨ menu, which
 also arms TNT); a snail takes a minute, crawling along the bottom. The
 same menu picks how your bubbles look, which sticks until you change it.
+Tap the room's name to change what's behind the messages, for everyone (see
+ChatBackdrop).
 Tap someone's face to throw a tomato (or a heart) at them, for everyone to
 see (see helpers/chat/throwing.js).
 The room's pet sits in the corner, eating what's said (see ChatPet).
@@ -106,6 +109,8 @@ const boardButton = ref(null)
 const soundLimiter = createLimiter()
 const myLimiter = createLimiter()
 
+// What's behind the messages
+const backdropsOpen = ref(false)
 // Throwing things
 const aiming = ref(null) // the person you're about to throw at
 const throwLimiter = createLimiter()
@@ -332,6 +337,13 @@ const latest = computed(() => {
   return latestPlay(conversation.plays)
 })
 
+const backdrop = computed(() => {
+  version.value
+  return conversation.backdrop
+})
+
+const backdropName = computed(() => backdrop.value ? backdrop.value.name : 'sky')
+
 const roomName = computed(() => {
   version.value
   return conversation.about ? nameOf(conversation.about) : ''
@@ -399,6 +411,11 @@ function onInner(inner, live) {
     })
   } else if(result == 'play') {
     connection.loadProfiles([inner.pubkey])
+  } else if(result == 'backdrop') {
+    connection.loadProfiles([inner.pubkey])
+    if(live && inner.pubkey != viewer.value) {
+      showToast(`${profileOf(inner.pubkey).name} changed the backdrop to ${backdropNamed(conversation.backdrop.name).label}.`)
+    }
   } else {
     connection.loadProfiles([inner.pubkey])
     stopTyping(presence, inner.pubkey)
@@ -669,6 +686,7 @@ async function toggleDrawing() {
   if(!ready || !ready.pass) return showToast("Couldn't get ready to draw. Try again?")
   drawing.value = true
   boardOpen.value = false
+  backdropsOpen.value = false
   aiming.value = null
   picking.value = null
   analytics.track('chat-scribble', { what: 'draw' })
@@ -716,6 +734,7 @@ async function toggleBoard() {
   if(!viewer.value) return showToast('Log in to use the soundboard.')
   boardOpen.value = true
   drawing.value = false
+  backdropsOpen.value = false
   aiming.value = null
   // Sounds go out with your pass; with an extension this asks once
   const ready = await getReady(true)
@@ -756,6 +775,48 @@ function showSound(name, from) {
   fx.lettering({ x, y, text: sound.emoji + ' ' + sound.word, size: 38, tilt: Math.round((Math.random() - 0.5) * 16), color: '#ffe08a' })
 }
 
+// Backdrops
+
+function toggleBackdrops() {
+  backdropsOpen.value = !backdropsOpen.value
+  if(backdropsOpen.value) {
+    boardOpen.value = false
+    drawing.value = false
+    aiming.value = null
+  }
+}
+
+async function pickBackdrop(name) {
+  if(busy.value || !viewer.value || name == backdropName.value) return
+  busy.value = true
+  let inner
+  try {
+    inner = await sign(backdropTemplate(room, name))
+  } catch(error) {
+    busy.value = false
+    showToast(problemText(error.message))
+    return
+  }
+  busy.value = false
+
+  const before = conversation.backdrop
+  if(addInner(conversation, inner) != 'backdrop') return
+  version.value++
+  analytics.track('chat-backdrop', { backdrop: name })
+  if(fx && roomElement.value) {
+    const rect = roomElement.value.getBoundingClientRect()
+    const picked = backdropNamed(name)
+    fx.lettering({ x: rect.left + rect.width / 2, y: rect.top + rect.height * 0.45, text: picked.emoji + ' ' + picked.label + '!', size: 40, tilt: -5, color: '#ffe08a' })
+  }
+
+  const accepted = await connection.publish(wrap(room, inner))
+  if(accepted == 0) {
+    if(conversation.backdrop && conversation.backdrop.id == inner.id) conversation.backdrop = before
+    version.value++
+    showToast(problemText('no-relay'))
+  }
+}
+
 // Throwing things
 
 async function aimAt(pubkey) {
@@ -766,6 +827,7 @@ async function aimAt(pubkey) {
   if(!viewer.value) return showToast('Log in to throw things.')
   aiming.value = pubkey
   boardOpen.value = false
+  backdropsOpen.value = false
   drawing.value = false
   picking.value = null
   // Throws go out with your pass, like sounds
@@ -938,6 +1000,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div ref="roomElement" class="chat-room" :class="{ '-drawing': drawing }">
+    <ChatBackdrop :name="backdropName" />
     <ChatScribble
       :strokes="shownStrokes"
       :fresh="freshStrokes"
@@ -951,7 +1014,14 @@ onBeforeUnmount(() => {
     <div class="bar">
       <button v-squash class="back" aria-label="All rooms" title="All rooms" @click="emit('leave')">‹</button>
       <div class="title">
-        <h1>{{ roomName || (loaded ? 'Unnamed room' : '…') }}</h1>
+        <h1>
+          <button
+            class="name"
+            :aria-expanded="backdropsOpen"
+            title="Change the backdrop, for everyone"
+            @click="toggleBackdrops"
+          ><span class="words">{{ roomName || (loaded ? 'Unnamed room' : '…') }}</span><span class="paint" aria-hidden="true">🎨</span></button>
+        </h1>
         <div v-if="hereText" class="here">
           <span class="faces">
             <button
@@ -1004,6 +1074,28 @@ onBeforeUnmount(() => {
         :title="muted ? 'Sound off' : 'Sound on'"
         @click="toggleMute"
       >{{ muted ? '🔇' : '🔊' }}</button>
+    </div>
+
+    <div v-if="backdropsOpen" class="backdrops" role="group" aria-label="Backdrop">
+      <div class="heading">
+        <span>Backdrop, for everyone here</span>
+        <span v-if="backdrop" class="by">picked by {{ backdrop.pubkey == viewer ? 'you' : profileOf(backdrop.pubkey).name }}</span>
+      </div>
+      <div class="choices">
+        <button
+          v-for="choice in BACKDROPS"
+          :key="choice.name"
+          v-squash
+          :class="['-' + choice.name, { '-on': backdropName == choice.name }]"
+          :aria-pressed="backdropName == choice.name"
+          :disabled="!viewer || busy"
+          @click="pickBackdrop(choice.name)"
+        >
+          <span class="emoji">{{ choice.emoji }}</span>
+          <span class="label">{{ choice.label }}</span>
+        </button>
+      </div>
+      <p v-if="!viewer" class="note">Log in to change it.</p>
     </div>
 
     <div v-if="boardOpen" class="soundboard" role="group" aria-label="Soundboard">
@@ -1338,7 +1430,7 @@ onBeforeUnmount(() => {
   flex-direction: column;
   padding-top: 70px;
 
-  > .bar, > .chat-player, > .messages, > .composer, > .draw-tools, > .soundboard, > .deliveries, > .send-as {
+  > .bar, > .chat-player, > .messages, > .composer, > .draw-tools, > .soundboard, > .backdrops, > .deliveries, > .send-as {
     position: relative;
     z-index: 1;
   }
@@ -1494,6 +1586,96 @@ onBeforeUnmount(() => {
 
     .emoji {
       font-size: 18px;
+    }
+  }
+
+  .backdrops {
+    z-index: 4;
+    width: calc(100% - 30px);
+    max-width: 730px;
+    margin: 0 auto 8px auto;
+    padding: 10px;
+    border-radius: 20px;
+    background: rgba(8, 10, 32, 0.65);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
+
+    .heading {
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 0 4px 8px 4px;
+      font-size: 13px;
+      font-weight: 700;
+
+      .by {
+        opacity: 0.7;
+        font-weight: 600;
+        overflow: hidden;
+        white-space: nowrap;
+        text-overflow: ellipsis;
+      }
+    }
+
+    .choices {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 6px;
+    }
+
+    button {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 2px;
+      padding: 10px 4px 8px 4px;
+      border: 0;
+      border-radius: 14px;
+      color: white;
+      cursor: pointer;
+      text-shadow: 0 1px 4px rgba(0, 0, 0, 0.5);
+      box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.15);
+
+      // A taste of each backdrop
+      &.-sky { background: linear-gradient(180deg, #5d8fc9, #c9e1d0); }
+      &.-sunset { background: linear-gradient(180deg, #4a1466, #ff7b5c 70%, #2a0b3d 70%); }
+      &.-space { background: radial-gradient(circle at 75% 35%, #e2667d 12%, transparent 13%), #120a2a; }
+      &.-ocean { background: linear-gradient(180deg, #2ab3d6, #063f6b); }
+      &.-comic { background: repeating-conic-gradient(from 0deg at 50% 50%, #ffd23f 0deg 10deg, #ff9a1f 10deg 20deg); }
+      &.-candy { background: radial-gradient(circle, rgba(255, 255, 255, 0.45) 4px, transparent 5px) 0 0 / 16px 16px, linear-gradient(160deg, #ff7ac0, #c77dff); }
+      &.-lava { background: radial-gradient(circle at 30% 70%, #ff5a3d 18%, transparent 40%), radial-gradient(circle at 70% 30%, #ffcf5c 12%, transparent 35%), #2b0f3a; }
+      &.-disco { background: conic-gradient(from 160deg at 50% 0%, transparent, rgba(255, 60, 200, 0.6) 10deg, transparent 20deg, rgba(60, 200, 255, 0.6) 30deg, transparent 40deg), #120a24; }
+
+      &.-on {
+        box-shadow: 0 0 0 3px #ffe08a, 0 0 12px rgba(255, 224, 138, 0.6);
+      }
+
+      &:disabled {
+        cursor: default;
+      }
+
+      &:disabled:not(.-on) {
+        filter: saturate(0.6);
+      }
+    }
+
+    .emoji {
+      font-size: 24px;
+      line-height: 1.1;
+    }
+
+    .label {
+      font-size: 11px;
+      font-weight: 800;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 100%;
+    }
+
+    .note {
+      margin: 8px 4px 0 4px;
+      font-size: 12px;
+      opacity: 0.8;
     }
   }
 
@@ -1760,6 +1942,42 @@ onBeforeUnmount(() => {
       font-family: 'PoetsenOne';
       font-size: 28px;
       text-shadow: 0 2px 12px rgba(0, 0, 0, 0.3);
+
+      // The name is a button: it opens the backdrops
+      .name {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        max-width: 100%;
+        height: auto;
+        padding: 0;
+        font: inherit;
+        color: inherit;
+        background: none;
+        text-shadow: inherit;
+
+        &:hover {
+          background: none;
+
+          .paint {
+            opacity: 1;
+            transform: rotate(-12deg) scale(1.15);
+          }
+        }
+
+        .words {
+          overflow: hidden;
+          white-space: nowrap;
+          text-overflow: ellipsis;
+        }
+
+        .paint {
+          flex-shrink: 0;
+          font-size: 0.6em;
+          opacity: 0.75;
+          transition: transform 200ms cubic-bezier(0.3, 1.6, 0.5, 1), opacity 150ms;
+        }
+      }
     }
 
     button {

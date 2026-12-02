@@ -30,6 +30,7 @@ export const INNER = {
   MESSAGE: 9, // a chat message, text in content
   ABOUT: 41, // the room's name, as JSON in content
   PLAY: 8644, // what the room's player is playing, see playlist.js
+  BACKDROP: 8646, // what's behind the room's messages, see backdrops.js
   REACTION: 7 // an emoji on a message: e tag, content, and how big (1 to 3)
 }
 
