@@ -1,6 +1,7 @@
 import { INNER, REACTIONS, MAX_SIZE, ANIMALS, SNAIL_DELAY, LOOKS, nameOf, expirationOf } from '@/helpers/chat/room.js'
 import { greetingOf } from '@/helpers/gm/greetings.js'
 import { videoIdIn, readPlay } from '@/helpers/chat/playlist.js'
+import { readBackdrop, newerBackdrop } from '@/helpers/chat/backdrops.js'
 
 /*
 
@@ -21,7 +22,7 @@ const GROUP_GAP = 5 * 60
 const RISE_GAP = 3 * 3600
 
 export function createConversation() {
-  return { messages: [], ids: new Set(), about: null, plays: [], reactions: new Map() }
+  return { messages: [], ids: new Set(), about: null, plays: [], reactions: new Map(), backdrop: null }
 }
 
 // The gm or gn a message says, or null.
@@ -54,6 +55,15 @@ export function addInner(conversation, inner, { pending = false, now = Math.floo
     conversation.ids.add(inner.id)
     conversation.about = inner
     return 'about'
+  }
+
+  if(inner.kind == INNER.BACKDROP) {
+    const backdrop = readBackdrop(inner)
+    if(!backdrop) return null
+    conversation.ids.add(inner.id)
+    if(newerBackdrop(conversation.backdrop, backdrop) != backdrop) return null
+    conversation.backdrop = backdrop
+    return 'backdrop'
   }
 
   if(inner.kind == INNER.PLAY) {
