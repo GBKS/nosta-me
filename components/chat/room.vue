@@ -12,6 +12,7 @@ import { strokeEvent, readStroke, visibleStrokes, COLORS, WIDTHS } from '@/helpe
 import { SOUNDS, soundNamed, soundState, createLimiter, playSound } from '@/helpers/chat/soundboard.js'
 import { BACKDROPS, backdropNamed, backdropTemplate } from '@/helpers/chat/backdrops.js'
 import { THINGS, thingNamed, throwState } from '@/helpers/chat/throwing.js'
+import { bigEmojiCount, KAOMOJI, ARMS, withArms, addToDraft } from '@/helpers/chat/faces.js'
 import { petOf, foodOf, stageOf, lastFed, moodOf, recentOf } from '@/helpers/chat/pet.js'
 import { sign } from '@/helpers/gm/publisher.js'
 import * as sounds from '@/helpers/gm/sounds.js'
@@ -33,7 +34,9 @@ scribble on (see ChatScribble). 🎛️ opens the soundboard: silly sounds
 everyone in the room hears right then, sent along with the presence
 signals. Messages can be sent by pigeon, snail or dino (the ✨ menu, which
 also arms TNT); a snail takes a minute, crawling along the bottom. The
-same menu picks how your bubbles look, which sticks until you change it.
+same menu picks how your bubbles look, which sticks until you change it,
+and holds kaomoji to add to what you're writing (see helpers/chat/faces.js).
+A message of only one to three emoji shows big, without a bubble.
 Tap the room's name to change what's behind the messages, for everyone (see
 ChatBackdrop).
 Tap someone's face to throw a tomato (or a heart) at them, for everyone to
@@ -79,6 +82,7 @@ const fuse = ref(0) // seconds of fuse for the next message, 0 for none
 let chargeTimer = null
 const carrier = ref(null) // the animal carrying the next message
 const sendAsOpen = ref(false)
+const textarea = ref(null)
 
 // How your bubbles look; remembered for all rooms
 const LOOK_STORAGE = 'chatLook'
@@ -626,6 +630,35 @@ const sendAsText = computed(() => {
   return parts.join(', ')
 })
 
+// Kaomoji from the ✨ menu go at the end of what you're writing
+const loneEmoji = computed(() => bigEmojiCount(text.value) == 1 ? text.value.trim() : '😊')
+
+function addFace(face) {
+  putInDraft(addToDraft(text.value, face))
+}
+
+function addArms(arms) {
+  putInDraft(withArms(text.value, arms))
+}
+
+function putInDraft(value) {
+  if(value.length > MAX_TEXT) return showToast("That doesn't fit in this message.")
+  text.value = value
+  sendAsOpen.value = false
+  nextTick(() => {
+    const box = textarea.value
+    if(!box) return
+    box.focus()
+    box.setSelectionRange(value.length, value.length)
+  })
+}
+
+// How many emoji a message shows big, 0 for a normal bubble. TNT keeps its
+// bubble so the fuse has somewhere to burn.
+function bigOf(message) {
+  return message.expires ? 0 : bigEmojiCount(message.text)
+}
+
 // Where a snail is on its way across, 0 to 100
 function snailProgress(message) {
   return Math.min(100, Math.max(0, (clock.value - message.t) / SNAIL_DELAY * 100))
@@ -1165,7 +1198,7 @@ onBeforeUnmount(() => {
                 <div
                   v-arrive="arrival(message)"
                   class="bubble"
-                  :class="['-look-' + message.look, { '-pending': message.pending, '-tnt': message.expires, '-sizzle': message.expires && message.expires - clock <= 10, '-picking': picking == message.id }]"
+                  :class="[bigOf(message) ? '-big -big' + bigOf(message) : '-look-' + message.look, { '-pending': message.pending, '-tnt': message.expires, '-sizzle': message.expires && message.expires - clock <= 10, '-picking': picking == message.id }]"
                   :data-id="message.id"
                   @click="togglePicker(message)"
                 >
@@ -1300,6 +1333,24 @@ onBeforeUnmount(() => {
           @click="fuse = seconds"
         ><span class="emoji">💣</span>{{ fuseLabel(seconds) }}</button>
       </div>
+      <div class="row faces" role="group" aria-label="Kaomoji">
+        <button
+          v-for="face in KAOMOJI"
+          :key="face"
+          v-squash
+          :title="'Add ' + face"
+          @click="addFace(face)"
+        >{{ face }}</button>
+      </div>
+      <div class="row faces" role="group" aria-label="Arms around an emoji">
+        <button
+          v-for="arms in ARMS"
+          :key="arms.join('')"
+          v-squash
+          :title="'Add ' + arms[0] + loneEmoji + arms[1]"
+          @click="addArms(arms)"
+        >{{ arms[0] }}{{ loneEmoji }}{{ arms[1] }}</button>
+      </div>
       <div class="row looks" role="group" aria-label="Your bubbles">
         <button
           v-for="value in LOOKS"
@@ -1322,11 +1373,12 @@ onBeforeUnmount(() => {
           class="tnt"
           :class="{ '-armed': fuse || carrier }"
           :aria-expanded="sendAsOpen"
-          :aria-label="sendAsText ? 'Send as: ' + sendAsText + '. Change' : 'Send by animal, or as TNT'"
-          :title="sendAsText || 'Send by animal, or as TNT'"
+          :aria-label="sendAsText ? 'Send as: ' + sendAsText + '. Change' : 'Kaomoji, bubbles, animals and TNT'"
+          :title="sendAsText || 'Kaomoji, bubbles, animals and TNT'"
           @click="sendAsOpen = !sendAsOpen"
         >{{ sendAsLabel }}</button>
         <textarea
+          ref="textarea"
           v-model="text"
           rows="1"
           :maxlength="MAX_TEXT"
@@ -1586,6 +1638,19 @@ onBeforeUnmount(() => {
 
     .emoji {
       font-size: 18px;
+    }
+
+    // Kaomoji scroll sideways instead of piling up
+    .faces {
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      scrollbar-width: none;
+
+      button {
+        flex-shrink: 0;
+        font-weight: 500;
+        white-space: nowrap;
+      }
     }
   }
 
@@ -2393,6 +2458,34 @@ onBeforeUnmount(() => {
     // Bubble looks, mine or not. TNT keeps its hazard stripes.
     .bubble:not(.-tnt) {
       @include bubble-looks;
+    }
+
+    // Only a few emoji: no bubble, just the emoji, big
+    .bubble.-big {
+      padding: 0 2px;
+      border: 0;
+      border-radius: 0;
+      line-height: 1.15;
+      background: none;
+      box-shadow: none;
+      filter: drop-shadow(0 4px 10px rgba(0, 0, 0, 0.25));
+
+      &.-big1 {
+        font-size: 64px;
+      }
+
+      &.-big2 {
+        font-size: 52px;
+      }
+
+      &.-big3 {
+        font-size: 44px;
+      }
+
+      &.-picking {
+        box-shadow: none;
+        filter: drop-shadow(0 0 3px #ffe08a) drop-shadow(0 0 8px rgba(255, 224, 138, 0.9));
+      }
     }
   }
 
