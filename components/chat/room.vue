@@ -1,7 +1,7 @@
 <script setup>
 import { ref, shallowRef, reactive, computed, watch, nextTick, inject, onMounted, onBeforeUnmount } from 'vue'
 import { useSessionStore, LOGIN_TYPE } from '@/stores/session'
-import { decodeRoomKey, openRoom, roomLink, messageTemplate, reactionTemplate, wrap, nameOf, MAX_TEXT, REACTIONS, MAX_SIZE, FUSES, SNAIL_DELAY, LOOKS } from '@/helpers/chat/room.js'
+import { decodeRoomKey, openRoom, roomLink, messageTemplate, reactionTemplate, wrap, nameOf, MAX_TEXT, REACTIONS, MAX_SIZE, FUSES, SNAIL_DELAY, LOOKS, FONTS } from '@/helpers/chat/room.js'
 import { createConversation, addInner, removeMessage, blocksOf, reactionsOf, explode, arrived, arrivalOf } from '@/helpers/chat/conversation.js'
 import { playTemplate, tracksOf, latestPlay, onAir } from '@/helpers/chat/playlist.js'
 import { connectRoom } from '@/helpers/chat/connection.js'
@@ -12,7 +12,7 @@ import { strokeEvent, readStroke, visibleStrokes, COLORS, WIDTHS } from '@/helpe
 import { SOUNDS, soundNamed, soundState, createLimiter, playSound } from '@/helpers/chat/soundboard.js'
 import { BACKDROPS, backdropNamed, backdropTemplate } from '@/helpers/chat/backdrops.js'
 import { THINGS, thingNamed, throwState } from '@/helpers/chat/throwing.js'
-import { bigEmojiCount, KAOMOJI, ARMS, withArms, addToDraft } from '@/helpers/chat/faces.js'
+import { bigEmojiCount, KAOMOJI, ARMS, withArms, addToDraft, wordsOf } from '@/helpers/chat/faces.js'
 import { petOf, foodOf, stageOf, lastFed, moodOf, recentOf } from '@/helpers/chat/pet.js'
 import { sign } from '@/helpers/gm/publisher.js'
 import * as sounds from '@/helpers/gm/sounds.js'
@@ -36,6 +36,8 @@ signals. Messages can be sent by pigeon, snail or dino (the ✨ menu, which
 also arms TNT); a snail takes a minute, crawling along the bottom. The
 same menu picks how your bubbles look, which sticks until you change it,
 and holds kaomoji to add to what you're writing (see helpers/chat/faces.js).
+It also picks how the words of your next message are written: shouted,
+whispered, waving, rainbow, typewriter or fancy.
 A message of only one to three emoji shows big, without a bubble.
 Tap the room's name to change what's behind the messages, for everyone (see
 ChatBackdrop).
@@ -83,6 +85,10 @@ let chargeTimer = null
 const carrier = ref(null) // the animal carrying the next message
 const sendAsOpen = ref(false)
 const textarea = ref(null)
+
+// How the words of the next message are written
+const FONT_NAMES = { plain: 'Plain', shout: 'Shout', whisper: 'Whisper', wave: 'Wave', rainbow: 'Rainbow', mono: 'Typewriter', fancy: 'Fancy' }
+const font = ref('plain')
 
 // How your bubbles look; remembered for all rooms
 const LOOK_STORAGE = 'chatLook'
@@ -455,7 +461,7 @@ async function send(value) {
   if(fromQuick && button) wobble(button)
   let inner
   try {
-    inner = await sign(messageTemplate(room, content, undefined, { fuse: fromQuick ? 0 : fuse.value, by: fromQuick ? null : carrier.value, look: look.value }))
+    inner = await sign(messageTemplate(room, content, undefined, { fuse: fromQuick ? 0 : fuse.value, by: fromQuick ? null : carrier.value, look: look.value, font: fromQuick ? null : font.value }))
   } catch(error) {
     busy.value = false
     showToast(problemText(error.message))
@@ -469,13 +475,14 @@ async function send(value) {
   if(!fromQuick) {
     fuse.value = 0
     carrier.value = null
+    font.value = 'plain'
     sendAsOpen.value = false
   }
   markFresh(message.id)
   version.value++
   scrollToBottom()
   nextTick(feedPet)
-  analytics.track('chat-send', { type: message.greeting || (message.video ? 'video' : 'text'), tnt: message.expires ? 'yes' : 'no', by: message.by || 'none', look: message.look })
+  analytics.track('chat-send', { type: message.greeting || (message.video ? 'video' : 'text'), tnt: message.expires ? 'yes' : 'no', by: message.by || 'none', look: message.look, font: message.font })
 
   const accepted = await connection.publish(wrap(room, inner))
   if(accepted == 0) {
@@ -618,6 +625,7 @@ const sendAsLabel = computed(() => {
   const animal = CARRIERS.find(option => option.by && option.by == carrier.value)
   const parts = []
   if(animal) parts.push(animal.emoji)
+  if(font.value != 'plain') parts.push('🔤')
   if(fuse.value) parts.push('💣')
   return parts.join('') || '✨'
 })
@@ -626,6 +634,7 @@ const sendAsText = computed(() => {
   const animal = CARRIERS.find(option => option.by && option.by == carrier.value)
   const parts = []
   if(animal) parts.push('By ' + animal.label.replace(' (1 min)', '').toLowerCase())
+  if(font.value != 'plain') parts.push(parts.length ? FONT_NAMES[font.value].toLowerCase() + ' text' : FONT_NAMES[font.value] + ' text')
   if(fuse.value) parts.push('blows up after ' + fuseLabel(fuse.value))
   return parts.join(', ')
 })
@@ -1202,7 +1211,8 @@ onBeforeUnmount(() => {
                   :data-id="message.id"
                   @click="togglePicker(message)"
                 >
-                  {{ message.text }}
+                  <span v-if="message.font == 'wave' && !bigOf(message)" class="words -font-wave"><template v-for="(word, w) in wordsOf(message.text)" :key="w"><template v-if="word.space">{{ word.space }}</template><span v-else class="word"><span v-for="(letter, l) in word.letters" :key="l" class="letter" :style="{ '--i': (word.start + l) % 24 }">{{ letter }}</span></span></template></span>
+                  <span v-else class="words" :class="bigOf(message) ? null : '-font-' + message.font">{{ message.text }}</span>
                   <span v-if="message.expires" class="fuse" :title="'Blows up at ' + timeOf(message.expires)">💣 {{ fuseLeft(message) }}</span>
                 </div>
                 <div v-if="picking == message.id" class="picker" role="group" aria-label="React">
@@ -1333,6 +1343,17 @@ onBeforeUnmount(() => {
           @click="fuse = seconds"
         ><span class="emoji">💣</span>{{ fuseLabel(seconds) }}</button>
       </div>
+      <div class="row fonts" role="group" aria-label="Text">
+        <button
+          v-for="value in FONTS"
+          :key="value"
+          v-squash
+          :class="{ '-on': font == value }"
+          :aria-pressed="font == value"
+          :title="value == 'plain' ? 'Plain text' : FONT_NAMES[value] + ' text, for the next message'"
+          @click="font = value"
+        ><span class="sample" :class="'-font-' + value">Aa</span>{{ FONT_NAMES[value] }}</button>
+      </div>
       <div class="row faces" role="group" aria-label="Kaomoji">
         <button
           v-for="face in KAOMOJI"
@@ -1371,7 +1392,7 @@ onBeforeUnmount(() => {
         <button
           v-squash
           class="tnt"
-          :class="{ '-armed': fuse || carrier }"
+          :class="{ '-armed': fuse || carrier || font != 'plain' }"
           :aria-expanded="sendAsOpen"
           :aria-label="sendAsText ? 'Send as: ' + sendAsText + '. Change' : 'Kaomoji, bubbles, animals and TNT'"
           :title="sendAsText || 'Kaomoji, bubbles, animals and TNT'"
@@ -1380,6 +1401,7 @@ onBeforeUnmount(() => {
         <textarea
           ref="textarea"
           v-model="text"
+          :class="'-font-' + font"
           rows="1"
           :maxlength="MAX_TEXT"
           :placeholder="sendAsText || 'Say something'"
@@ -1400,6 +1422,82 @@ onBeforeUnmount(() => {
 <style scoped lang="scss">
 
 // The bubble looks, for bubbles and the samples in the menu
+// How the words are written, for bubbles, the samples in the menu and the
+// box you write in (which keeps its background, so no rainbow there)
+@mixin text-fonts($painted: true) {
+  &.-font-shout {
+    font-family: 'PoetsenOne', sans-serif;
+    font-size: 1.25em;
+    letter-spacing: 0.02em;
+    text-transform: uppercase;
+  }
+
+  &.-font-whisper {
+    font-size: 0.85em;
+    font-style: italic;
+    letter-spacing: 0.05em;
+    text-transform: lowercase;
+    color: color-mix(in srgb, currentColor 65%, transparent);
+  }
+
+  &.-font-wave {
+    .word {
+      white-space: nowrap;
+    }
+
+    .letter {
+      display: inline-block;
+      animation: wave 1.8s ease-in-out infinite;
+      animation-delay: calc(var(--i) * 70ms);
+    }
+  }
+
+  @if $painted {
+    &.-font-rainbow {
+      font-weight: 800;
+      color: transparent;
+      background: linear-gradient(90deg, #e2462c, #f08a00, #2a9d3a, #1f7ae0, #8a3ffc, #e2462c) 0 0 / 200% 100%;
+      -webkit-background-clip: text;
+      background-clip: text;
+      text-shadow: none; // a glow would show through the clipped letters
+      animation: rainbow 4s linear infinite;
+    }
+  }
+
+  &.-font-mono {
+    font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+    font-size: 0.92em;
+  }
+
+  &.-font-fancy {
+    font-family: 'Snell Roundhand', 'Apple Chancery', 'Segoe Script', 'Brush Script MT', cursive;
+    font-size: 1.3em;
+    line-height: 1.15;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    &.-font-wave .letter, &.-font-rainbow {
+      animation: none;
+    }
+  }
+}
+
+@keyframes wave {
+  0%, 60%, 100% {
+    transform: translateY(0);
+  }
+
+  30% {
+    transform: translateY(-0.3em);
+  }
+}
+
+@keyframes rainbow {
+  to {
+    background-position: -200% 0;
+  }
+}
+
 @mixin bubble-looks {
   &.-look-comic {
     font-family: 'PoetsenOne';
@@ -1640,8 +1738,16 @@ onBeforeUnmount(() => {
       font-size: 18px;
     }
 
-    // Kaomoji scroll sideways instead of piling up
-    .faces {
+    .fonts .sample {
+      min-width: 22px;
+      font-size: 15px;
+      text-align: center;
+
+      @include text-fonts;
+    }
+
+    // Kaomoji and text styles scroll sideways instead of piling up
+    .faces, .fonts {
       flex-wrap: nowrap;
       overflow-x: auto;
       scrollbar-width: none;
@@ -2460,6 +2566,10 @@ onBeforeUnmount(() => {
       @include bubble-looks;
     }
 
+    .bubble .words {
+      @include text-fonts;
+    }
+
     // Only a few emoji: no bubble, just the emoji, big
     .bubble.-big {
       padding: 0 2px;
@@ -2512,6 +2622,13 @@ onBeforeUnmount(() => {
       color: #1a1a2e;
       background: rgba(255, 255, 255, 0.95);
       box-shadow: 0 6px 24px rgba(0, 0, 0, 0.18);
+
+      // A preview of the text style. Stays at 16px so phones don't zoom in.
+      @include text-fonts(false);
+
+      &[class] {
+        font-size: 16px;
+      }
     }
 
     button, .login {
