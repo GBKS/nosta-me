@@ -1,4 +1,4 @@
-import { INNER, REACTIONS, MAX_SIZE, ANIMALS, SNAIL_DELAY, LOOKS, nameOf, expirationOf } from '@/helpers/chat/room.js'
+import { INNER, REACTIONS, MAX_SIZE, ANIMALS, SNAIL_DELAY, LOOKS, FONTS, nameOf, expirationOf } from '@/helpers/chat/room.js'
 import { greetingOf } from '@/helpers/gm/greetings.js'
 import { videoIdIn, readPlay } from '@/helpers/chat/playlist.js'
 import { readBackdrop, newerBackdrop } from '@/helpers/chat/backdrops.js'
@@ -90,6 +90,7 @@ export function addInner(conversation, inner, { pending = false, now = Math.floo
     expires,
     by: animalOf(inner),
     look: lookOf(inner),
+    font: fontOf(inner),
     pending
   }
 
@@ -106,6 +107,12 @@ export function addInner(conversation, inner, { pending = false, now = Math.floo
 function lookOf(inner) {
   const tag = inner.tags.find(tag => tag[0] == 'look')
   return tag && LOOKS.includes(tag[1]) ? tag[1] : 'classic'
+}
+
+// How the words are written: one of FONTS, 'plain' if it says nothing we know.
+function fontOf(inner) {
+  const tag = inner.tags.find(tag => tag[0] == 'font')
+  return tag && FONTS.includes(tag[1]) ? tag[1] : 'plain'
 }
 
 function animalOf(inner) {

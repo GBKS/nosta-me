@@ -15,7 +15,7 @@ const segmenter = typeof Intl != 'undefined' && Intl.Segmenter ? new Intl.Segmen
 // One emoji, including skin tones, ZWJ families, flags and keycaps.
 const EMOJI = /^(?:\p{Extended_Pictographic}|\p{Regional_Indicator}|[0-9#*]️?⃣)/u
 
-function graphemes(text) {
+export function graphemes(text) {
   if(segmenter) return Array.from(segmenter.segment(text), part => part.segment)
   return Array.from(text)
 }
@@ -26,6 +26,20 @@ export function bigEmojiCount(text) {
   const parts = graphemes(String(text || '').trim()).filter(part => part.trim())
   if(!parts.length || parts.length > MAX_BIG) return 0
   return parts.every(part => EMOJI.test(part)) ? parts.length : 0
+}
+
+// Words and the spaces between them, each word split into letters, for
+// text whose letters move one by one: [{ space: ' ' }, { letters: [...],
+// start }], where start counts the letters before this word.
+export function wordsOf(text) {
+  let count = 0
+  return String(text || '').split(/(\s+)/).filter(Boolean).map(part => {
+    if(!part.trim()) return { space: part }
+    const letters = graphemes(part)
+    const word = { letters, start: count }
+    count += letters.length
+    return word
+  })
 }
 
 export const KAOMOJI = [
